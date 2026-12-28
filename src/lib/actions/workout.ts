@@ -21,7 +21,7 @@ import {
 import { getCurrentUser } from "@/lib/session";
 import { isUuid } from "@/lib/uuid";
 import { getPreviousSets, type PreviousSet } from "@/lib/queries/workout";
-import { isBlobUrl } from "@/lib/blob";
+import { isOwnBlobUrl } from "@/lib/blob";
 import { recalculatePersonalRecords } from "@/lib/records";
 import { recordsSomething, sumSetTotals } from "@/lib/workout-totals";
 import { estimate1RM } from "@/lib/utils";
@@ -1172,7 +1172,7 @@ export async function finishWorkout(
   );
   const prs: FinishSummary["prs"] = [];
   const photoUrl =
-    opts.photoUrl && isBlobUrl(opts.photoUrl) ? opts.photoUrl : null;
+    opts.photoUrl && isOwnBlobUrl(opts.photoUrl, me.id) ? opts.photoUrl : null;
 
   let totals: { totalVolumeKg: number; totalReps: number; totalSets: number };
   try {

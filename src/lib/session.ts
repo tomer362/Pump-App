@@ -2,6 +2,7 @@ import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { cache } from "react";
 import { auth } from "./auth";
+import { isFresh } from "./account-deletion";
 import { db } from "./db";
 import { user as userTable, type User } from "./db/schema";
 import { eq } from "drizzle-orm";
@@ -38,3 +39,18 @@ export async function requireUser(): Promise<User> {
   return current;
 }
 
+/**
+ * The current session if it was created in the last few minutes, else null.
+ *
+ * For the one action a long-lived cookie must not be enough for. Reads the
+ * session row itself: the cookie cache is up to five minutes behind, and would
+ * go on vouching for a session that has since been revoked.
+ */
+export async function getFreshSession() {
+  const current = await auth.api.getSession({
+    headers: await headers(),
+    query: { disableCookieCache: true },
+  });
+  if (!current || !isFresh(new Date(current.session.createdAt))) return null;
+  return current.session;
+}

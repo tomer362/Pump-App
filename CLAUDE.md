@@ -41,6 +41,7 @@ Translated from the original Hebrew note; all of it is implemented.
 | 17 | Weekly per-muscle volume | `getMuscleVolume`, `components/stats/muscle-volume-chart.tsx` |
 | 18 | Quick-log a set outside a workout | `lib/actions/quick-log.ts`, `components/exercise/quick-log-{dock,sheet}.tsx` |
 | 19 | Export your history (CSV/JSON) | `/settings` (everything), `/exercises/[id]` download icon (one lift); `lib/history-export.ts` |
+| 20 | Delete your account | `/settings/delete`, `lib/actions/account.ts`, `lib/account-deletion.ts` |
 
 Exercises is the fourth tab; **Stats** is a button in its nav bar, plus a row on
 the profile. The library and the per-exercise page (charts, rep maxes, records)
@@ -841,6 +842,29 @@ iOS Safari doesn't implement it, so never make a haptic the sole feedback.
   because it has no server render for `router.refresh()` to reach: it rewrites
   its own per-id cache entry instead. The history/charts/records tabs stay off
   the sheet — six aggregates behind a sheet opened mid-build is the wrong trade.
+- **Deleting an account is more than `DELETE FROM "user"`** (`lib/account-deletion.ts`,
+  one transaction, immediate, no undo). The cascade is right about your own
+  rows and wrong about everyone else's. Starting a workout from a public routine
+  or joining a co-op copies `exercise_id` verbatim, so strangers' sets hang off
+  *your* custom exercise: each of them gets a fresh clone first, never a match by
+  name, so sets and records carry over untouched. Like and comment counters move
+  by what was removed, a co-op room passes to its next lifter, and a gym nobody
+  else uses goes. **A new table that references `user` cascades; a new
+  denormalised counter, or a row other people can point at, needs a step here.**
+- **A 30-day cookie must not be enough to delete an account.** The action takes no
+  id, and wants a session *created* in the last ten minutes, read from the
+  database rather than the cookie cache and again under the row lock, plus the
+  username typed out (which is what catches re-authenticating as a different
+  Google account). Better Auth's own `/delete-user` stays disabled: it takes a
+  day-old session and does none of the above. `/update-user` is in
+  `disabledPaths` because it writes `image` unchecked, past `setAvatar`.
+- **Uploads are filed under `u/<userId>/`, and the server enforces it.** The URL
+  used to be the only record of a photo, so nothing could say whose it was.
+  Deletion queues the folder in `blob_deletion` inside its transaction, and
+  `drainBlobDeletions` empties it after the response and again on later upload
+  requests: no cron, and a second sweep once the last upload token has expired.
+  Older URLs carry no owner, so one is deleted only if no other row uses it, or
+  claiming somebody's photo as your avatar would be a way to delete it.
 - **The export format carries no ids and nothing the app treats as vetted.**
   `lib/routine-transfer.ts` is pure and `.strict()` at every level, which is
   what makes the exclusions enforceable rather than aspirational: no uuids

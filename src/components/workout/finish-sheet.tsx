@@ -27,6 +27,7 @@ export function FinishSheet({
   open,
   onClose,
   workoutId,
+  userId,
   defaultName,
   defaultNote,
   unit,
@@ -40,6 +41,7 @@ export function FinishSheet({
   open: boolean;
   onClose: () => void;
   workoutId: string;
+  userId: string;
   defaultName: string;
   defaultNote: string;
   unit: "kg" | "lb";
@@ -227,7 +229,7 @@ export function FinishSheet({
               <PhotoInput
                 value={photoUrl}
                 onChange={setPhotoUrl}
-                prefix="workouts"
+                prefix={`u/${userId}/workouts`}
                 label="Add a photo"
               />
             </div>

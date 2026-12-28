@@ -402,7 +402,10 @@ export const routineExercise = pgTable(
     intervalWorkSeconds: integer("interval_work_seconds"),
     intervalRestSeconds: integer("interval_rest_seconds"),
   },
-  (t) => [index("routine_exercise_routine_idx").on(t.routineId)],
+  (t) => [
+    index("routine_exercise_routine_idx").on(t.routineId),
+    index("routine_exercise_exercise_idx").on(t.exerciseId), // cascade
+  ],
 );
 
 export const SET_TYPES = ["normal", "warmup", "drop", "failure"] as const;
@@ -469,6 +472,7 @@ export const workout = pgTable(
   (t) => [
     index("workout_user_started_idx").on(t.userId, t.startedAt),
     index("workout_active_idx").on(t.userId, t.endedAt),
+    index("workout_routine_idx").on(t.routineId), // cascade
     // Quick-log looks up "my open quick-log session" on every logged set.
     index("workout_user_kind_started_idx").on(t.userId, t.kind, t.startedAt),
     // Enforces "at most one unfinished workout per user" in the database.
@@ -498,7 +502,10 @@ export const workoutExercise = pgTable(
     intervalWorkSeconds: integer("interval_work_seconds"),
     intervalRestSeconds: integer("interval_rest_seconds"),
   },
-  (t) => [index("workout_exercise_workout_idx").on(t.workoutId)],
+  (t) => [
+    index("workout_exercise_workout_idx").on(t.workoutId),
+    index("workout_exercise_exercise_idx").on(t.exerciseId), // cascade
+  ],
 );
 
 export const workoutSet = pgTable(
@@ -578,6 +585,11 @@ export const personalRecord = pgTable(
   (t) => [
     // One current record per user/exercise/kind — upserted as they improve.
     uniqueIndex("pr_unique_idx").on(t.userId, t.exerciseId, t.kind),
+    // These two, and every other index marked "cascade", exist for account
+    // deletion: Postgres looks up referencing rows once per deleted parent, so
+    // an unindexed FK turns a long history into thousands of table scans.
+    index("pr_workout_set_idx").on(t.workoutSetId),
+    index("pr_workout_idx").on(t.workoutId),
   ],
 );
 
@@ -727,7 +739,10 @@ export const postLike = pgTable(
       .references(() => user.id, { onDelete: "cascade" }),
     createdAt: timestamp("created_at").defaultNow().notNull(),
   },
-  (t) => [primaryKey({ columns: [t.postId, t.userId] })],
+  (t) => [
+    primaryKey({ columns: [t.postId, t.userId] }),
+    index("post_like_user_idx").on(t.userId), // cascade
+  ],
 );
 
 export const postComment = pgTable(
@@ -745,7 +760,10 @@ export const postComment = pgTable(
     body: text("body").notNull(),
     createdAt: timestamp("created_at").defaultNow().notNull(),
   },
-  (t) => [index("post_comment_post_idx").on(t.postId, t.createdAt)],
+  (t) => [
+    index("post_comment_post_idx").on(t.postId, t.createdAt),
+    index("post_comment_user_idx").on(t.userId), // cascade
+  ],
 );
 
 /* ==========================================================================
@@ -822,7 +840,11 @@ export const coopParticipant = pgTable(
     lastSetAt: timestamp("last_set_at"),
     restingUntil: timestamp("resting_until"),
   },
-  (t) => [primaryKey({ columns: [t.coopSessionId, t.userId] })],
+  (t) => [
+    primaryKey({ columns: [t.coopSessionId, t.userId] }),
+    index("coop_participant_user_idx").on(t.userId), // cascade
+    index("coop_participant_workout_idx").on(t.workoutId), // cascade
+  ],
 );
 
 /* ==========================================================================
@@ -895,6 +917,9 @@ export const notification = pgTable(
   (t) => [
     index("notification_user_idx").on(t.userId, t.createdAt),
     index("notification_unread_idx").on(t.userId, t.readAt),
+    index("notification_actor_idx").on(t.actorId), // cascade
+    index("notification_post_idx").on(t.postId), // cascade
+    index("notification_workout_idx").on(t.workoutId), // cascade
   ],
 );
 
@@ -919,6 +944,27 @@ export const rateLimit = pgTable(
   },
   (t) => [primaryKey({ columns: [t.userId, t.action] })],
 );
+
+/* ==========================================================================
+   Account deletion
+   ========================================================================== */
+
+/**
+ * Photos still to be removed from Blob storage after their owner deleted their
+ * account. Queued inside the deletion's own transaction, because storage can't
+ * take part in one: a function that dies after the commit would otherwise leave
+ * public photos nobody has a record of.
+ *
+ * No foreign key to `user` — the row has to outlive them. It is removed as soon
+ * as the files are gone (`lib/blob-cleanup.ts`).
+ */
+export const blobDeletion = pgTable("blob_deletion", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  kind: text("kind", { enum: ["prefix", "url"] }).notNull(),
+  target: text("target").notNull(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+  lastAttemptAt: timestamp("last_attempt_at"),
+});
 
 /* ==========================================================================
    Relations
