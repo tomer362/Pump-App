@@ -688,6 +688,13 @@ iOS Safari doesn't implement it, so never make a haptic the sole feedback.
   that someone else's live workout answers 404 on the wire, not just in the
   rendered output. Every other route has one — and needs one, because
   prefetching a dynamic route fetches the loading shell and nothing else.
+- **The `(app)` layout never awaits the database.** It sits above every
+  `loading.tsx`, so anything it waits for is a blank screen rather than a
+  skeleton — and the first query after a quiet spell also waits for Neon to
+  wake. It checks only that a session cookie *exists* (a signed-out visitor
+  still gets a real 307); **each page's own `requireUser()` is the access
+  check**, so a new page in the group must call it. `AppChrome` queries behind
+  its own `Suspense`.
 - **Motion constants live in `lib/motion.ts`; reduced motion comes from
   `useMotionPreset()`.** The `prefers-reduced-motion` block in `globals.css`
   zeroes CSS transitions and animations only — it cannot reach a JS-driven
