@@ -29,11 +29,25 @@ const globalForDb = globalThis as unknown as {
   __pumpDb?: ReturnType<typeof createDb>;
 };
 
+/**
+ * An idle connection that drops is routine here — Neon closes them when it
+ * scales to zero — and the pool already discards it and opens another. But the
+ * pool reports it as an `error` event, and one with no listener is an uncaught
+ * exception: enough to take down the warm function the next visitor needed.
+ */
+function onIdleError(err: Error) {
+  console.warn("[pump] idle database connection dropped:", err.message);
+}
+
 function createDb() {
   if (isNeon) {
-    return drizzleNeon(new NeonPool({ connectionString }), { schema });
+    const pool = new NeonPool({ connectionString });
+    pool.on("error", onIdleError);
+    return drizzleNeon(pool, { schema });
   }
-  return drizzleNode(new NodePool({ connectionString }), { schema });
+  const pool = new NodePool({ connectionString });
+  pool.on("error", onIdleError);
+  return drizzleNode(pool, { schema });
 }
 
 export const db = globalForDb.__pumpDb ?? createDb();
