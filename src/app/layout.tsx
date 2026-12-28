@@ -1,15 +1,19 @@
 import type { Metadata, Viewport } from "next";
-import { Archivo } from "next/font/google";
+import localFont from "next/font/local";
 import "./globals.css";
 import { ServiceWorkerRegistrar } from "@/components/service-worker";
 import { ScrollRestoration } from "@/components/ui/scroll-restoration";
 import { DocumentScrollGuard } from "@/components/ui/document-scroll-guard";
 import { Toaster } from "@/components/ui/toast";
 
-const archivo = Archivo({
+// Checked in rather than `next/font/google`, which downloads it from Google on
+// every build: when that response is one Turbopack can't read, the deploy fails
+// with nothing in the repo having changed. Variable file, latin subset, from
+// @fontsource-variable/archivo 6.0.1 (SIL OFL, `fonts/OFL.txt`).
+const archivo = localFont({
+  src: "./fonts/archivo-latin.woff2",
   variable: "--font-archivo",
-  subsets: ["latin"],
-  weight: ["500", "600", "700", "800"],
+  weight: "100 900",
   display: "swap",
 });
 
