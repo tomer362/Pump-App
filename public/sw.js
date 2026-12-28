@@ -1,9 +1,17 @@
 /* Pump service worker.
  *
- * Deliberately minimal: no route caching. A workout tracker's value is in the
- * live data, and a stale cached shell showing yesterday's sets is worse than a
- * spinner. The worker exists so the app is installable, can receive push, and
- * can carry a running workout outside the browser (see the `message` handler).
+ * It exists so the app is installable, can receive push, can carry a running
+ * workout outside the browser (see the `message` handler) — and so that one
+ * page, the workout being trained right now, still opens with no signal.
+ *
+ * That last one is the single exception to "no route caching". The rule stands
+ * for everything else: this app's value is in live data, and a stale shell
+ * showing yesterday's sets is worse than a spinner. What makes the live workout
+ * different is that its data isn't in the page. The phone holds the session
+ * itself (`src/lib/workout-outbox.ts`), and that record outranks whatever was
+ * rendered into the copy kept here — so the copy can be old without anything on
+ * screen being old. It is used only when the network fails, there is only ever
+ * one, and it goes when the workout does.
  */
 
 /**
@@ -16,22 +24,43 @@ const WORKOUT_TAG = "pump-workout";
 /** The settings screen's try-it-out alerts, which must never clobber a session. */
 const TEST_TAG = "pump-test";
 
-self.addEventListener("install", () => {
+/** The live workout's page: one entry, keyed by its path. */
+const PAGE_CACHE = "pump-workout-page-v1";
+/** The built files that page runs. Content-hashed, so never out of date. */
+const ASSET_CACHE = "pump-workout-assets-v1";
+/** What any other page falls back to, with the way back to the workout. */
+const OFFLINE_CACHE = "pump-offline-v1";
+const OFFLINE_URL = "/offline.html";
+
+self.addEventListener("install", (event) => {
   self.skipWaiting();
+  event.waitUntil(
+    caches
+      .open(OFFLINE_CACHE)
+      .then((cache) => cache.add(new Request(OFFLINE_URL, { cache: "reload" })))
+      .catch(() => undefined),
+  );
 });
 
 self.addEventListener("activate", (event) => {
   event.waitUntil(self.clients.claim());
-  // The one cell this worker keeps is versioned with it (see `STATE_CACHE`),
-  // so a generation that changes the alarm's shape never reads the old one.
-  // Anything from a previous generation is dropped here.
+  // Every page load goes through the fetch handler below. Preload lets the
+  // request leave while this worker is still starting, so having one costs an
+  // ordinary load nothing.
+  event.waitUntil(
+    Promise.resolve(self.registration.navigationPreload?.enable()).catch(
+      () => undefined,
+    ),
+  );
+  // Each cache is versioned by name, so a generation that changes a shape
+  // never reads the old one. Anything from a previous generation goes here.
   event.waitUntil(
     caches
       .keys()
       .then((keys) =>
         Promise.all(
           keys
-            .filter((k) => k.startsWith("pump-") && k !== STATE_CACHE)
+            .filter((k) => k.startsWith("pump-") && !CURRENT_CACHES.includes(k))
             .map((k) => caches.delete(k)),
         ),
       )
@@ -69,6 +98,134 @@ self.addEventListener("push", (event) => {
 });
 
 /* ---------------------------------------------------------------------------
+ * The live workout, with no signal.
+ * ------------------------------------------------------------------------- */
+
+const WORKOUT_PATH = /^\/workout\/[0-9a-f-]{36}$/;
+
+/**
+ * How long a page that could be shown at once waits for the network. One bar of
+ * signal doesn't refuse a request, it just never answers it.
+ */
+const PAGE_PATIENCE_MS = 4000;
+
+self.addEventListener("fetch", (event) => {
+  const { request } = event;
+  if (request.method !== "GET") return;
+  const url = new URL(request.url);
+  if (url.origin !== self.location.origin) return;
+
+  if (request.mode === "navigate") {
+    // Sign-in goes to Google and back through here; it is never ours to touch.
+    if (url.pathname.startsWith("/api/")) return;
+    event.respondWith(openPage(event, url));
+    return;
+  }
+  if (url.pathname.startsWith("/_next/static/")) {
+    event.respondWith(openAsset(request));
+  }
+});
+
+async function openPage(event, url) {
+  const network = (async () => (await event.preloadResponse) || fetch(event.request))();
+  // Raced below, so a rejection after the race is decided has to go somewhere.
+  network.catch(() => undefined);
+
+  const copy = WORKOUT_PATH.test(url.pathname)
+    ? await caches
+        .open(PAGE_CACHE)
+        .then((cache) => cache.match(url.pathname))
+        .catch(() => undefined)
+    : undefined;
+
+  if (copy) {
+    const late = new Promise((resolve) => setTimeout(resolve, PAGE_PATIENCE_MS, null));
+    const res = await Promise.race([network, late]).catch(() => null);
+    // A server that is up but failing is no more use than none.
+    return res && res.status < 500 ? res : copy;
+  }
+
+  try {
+    return await network;
+  } catch (err) {
+    const offline = await caches
+      .open(OFFLINE_CACHE)
+      .then((cache) => cache.match(OFFLINE_URL))
+      .catch(() => undefined);
+    if (offline) return offline;
+    throw err;
+  }
+}
+
+async function openAsset(request) {
+  const kept = await caches
+    .open(ASSET_CACHE)
+    .then((cache) => cache.match(request.url))
+    .catch(() => undefined);
+  return kept || fetch(request);
+}
+
+/**
+ * Put the live workout's page aside, with everything it needs to run.
+ *
+ * Fetched here rather than taken from the visit in progress: a workout is
+ * nearly always reached by an in-app navigation, which never asks for the HTML.
+ * Once per workout — that request renders the page, and a copy from the start
+ * of the session is as good as one from the end of it.
+ */
+async function rememberPage(path, loaded) {
+  if (!WORKOUT_PATH.test(path)) return;
+  const pages = await caches.open(PAGE_CACHE);
+  if (await pages.match(path)) return;
+
+  const res = await fetch(path, { credentials: "same-origin" });
+  // A redirect means it finished, or nobody is signed in.
+  if (!res.ok || res.redirected) return;
+  const html = await res.clone().text();
+  const origin = self.location.origin;
+  const inPage = (html.match(/\/_next\/static\/[^"'\\\s)<>]+/g) || []).map(
+    (p) => origin + p.replaceAll("&amp;", "&"),
+  );
+  const wanted = new Set(
+    [...inPage, ...(Array.isArray(loaded) ? loaded : [])].filter(
+      (u) => typeof u === "string" && u.startsWith(`${origin}/_next/static/`),
+    ),
+  );
+
+  const assets = await caches.open(ASSET_CACHE);
+  for (const old of await assets.keys()) {
+    if (!wanted.has(old.url)) await assets.delete(old);
+  }
+  const needed = new Set(inPage);
+  const stored = await Promise.all(
+    [...wanted].map(async (u) => {
+      try {
+        if (!(await assets.match(u))) await assets.add(u);
+        return true;
+      } catch {
+        return !needed.has(u);
+      }
+    }),
+  );
+  // A page missing a piece of itself opens blank, which is worse than the
+  // offline notice. The next visit tries again.
+  if (!stored.every(Boolean)) return;
+
+  for (const old of await pages.keys()) await pages.delete(old);
+  await pages.put(path, res);
+}
+
+async function forgetPage(path) {
+  const pages = await caches.open(PAGE_CACHE);
+  // Named, so ending one workout can't take a newer one's copy with it.
+  if (path) await pages.delete(path);
+  if (!path || !(await pages.keys()).length) {
+    await caches.delete(PAGE_CACHE);
+    await caches.delete(ASSET_CACHE);
+  }
+}
+
+/* ---------------------------------------------------------------------------
  * The live workout, outside the browser.
  *
  * The page can't do this itself. A backgrounded tab has its timers clamped to
@@ -96,13 +253,14 @@ self.addEventListener("push", (event) => {
 /**
  * The one thing this worker stores.
  *
- * `caches` is used here as a key/value cell, never as a route cache — the "no
- * route caching" rule at the top of this file still holds, and nothing in here
- * answers a `fetch`. It is Cache Storage rather than IndexedDB only because a
+ * `caches` is used here as a key/value cell, not as a route cache: nothing in
+ * this one answers a `fetch`. It is Cache Storage rather than IndexedDB only because a
  * single cell in IDB is forty lines of request plumbing and this is four.
  */
 const STATE_CACHE = "pump-workout-state-v2";
 const ALARM_KEY = "/__pump/rest-alarm";
+
+const CURRENT_CACHES = [STATE_CACHE, PAGE_CACHE, ASSET_CACHE, OFFLINE_CACHE];
 
 async function saveAlarm(alarm) {
   try {
@@ -291,6 +449,14 @@ self.addEventListener("message", (event) => {
   if (!msg || typeof msg.type !== "string") return;
 
   switch (msg.type) {
+    case "page-remember":
+      event.waitUntil(rememberPage(msg.path, msg.assets).catch(() => undefined));
+      return;
+
+    case "page-forget":
+      event.waitUntil(forgetPage(msg.path).catch(() => undefined));
+      return;
+
     case "workout-rest":
       event.waitUntil(
         armAlarm({ endsAt: msg.endsAt, body: msg.body, url: msg.url }),

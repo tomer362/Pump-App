@@ -433,6 +433,56 @@ export async function getRecentExercises(
     );
 }
 
+/** One pickable exercise, cut down to what a phone keeps for offline use. */
+export type OfflineLibraryRow = {
+  id: string;
+  name: string;
+  primaryMuscle: string;
+  equipment: string;
+  trackingType: string;
+  popularity: number;
+  isCustom: boolean;
+  isImported: boolean;
+  /** Epoch ms, or null if never trained. */
+  lastPerformedAt: number | null;
+};
+
+/**
+ * Everything this user could put in a workout, in the library's own order —
+ * the copy `lib/offline-library.ts` keeps for a picker with no signal.
+ *
+ * Capped like the search pool, by the same reasoning: nobody reaches it, and
+ * the most-trained rows are the right ones to keep if somebody does.
+ */
+export async function getOfflineLibrary(userId: string): Promise<OfflineLibraryRow[]> {
+  const [rows, recent] = await Promise.all([
+    db
+      .select(LIST_COLUMNS)
+      .from(exercise)
+      .where(
+        and(
+          or(isNull(exercise.ownerId), eq(exercise.ownerId, userId)),
+          isNull(exercise.archivedAt),
+        ),
+      )
+      .orderBy(desc(exercise.popularity), asc(exercise.name), asc(exercise.id))
+      .limit(EXERCISE_POOL_CAP),
+    getRecentExercises(userId, { limit: EXERCISE_RECENT_POOL }),
+  ]);
+  const last = new Map(recent.map((r) => [r.id, r.lastPerformedAt?.getTime() ?? null]));
+  return rows.map((r) => ({
+    id: r.id,
+    name: r.name,
+    primaryMuscle: r.primaryMuscle,
+    equipment: r.equipment,
+    trackingType: r.trackingType,
+    popularity: r.popularity,
+    isCustom: r.ownerId != null,
+    isImported: r.importedAt != null,
+    lastPerformedAt: last.get(r.id) ?? null,
+  }));
+}
+
 /**
  * The imported exercises that match the filters the user is already searching
  * with — what the picker's "Show N from imported routines" row expands.

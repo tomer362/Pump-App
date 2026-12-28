@@ -12,7 +12,13 @@ import {
 } from "@/components/ui/primitives";
 import { LoadGrid } from "@/components/workout/load-picker";
 import { createCoopSession, joinCoopSession } from "@/lib/actions/coop";
+import { STILL_SYNCING, settleEndedWorkouts } from "@/lib/workout-sync";
 import { cn } from "@/lib/utils";
+
+const UNREACHABLE = {
+  ok: false as const,
+  error: "Couldn't connect. Check your connection and try again.",
+};
 
 export function CoopLauncher({
   routines,
@@ -95,11 +101,13 @@ export function CoopLauncher({
             onClick={async () => {
               setBusy(true);
               setError(null);
-              const res = await createCoopSession({
-                name,
-                routineId,
-                loadMultiplier: multiplier,
-              });
+              const res = (await settleEndedWorkouts())
+                ? await createCoopSession({
+                    name,
+                    routineId,
+                    loadMultiplier: multiplier,
+                  }).catch(() => UNREACHABLE)
+                : { ok: false as const, error: STILL_SYNCING };
               setBusy(false);
               if (res.ok && res.data) {
                 router.push(`/coop/${res.data.coopSessionId}`);
@@ -175,7 +183,9 @@ export function CoopLauncher({
             onClick={async () => {
               setBusy(true);
               setError(null);
-              const res = await joinCoopSession(code);
+              const res = (await settleEndedWorkouts())
+                ? await joinCoopSession(code).catch(() => UNREACHABLE)
+                : { ok: false as const, error: STILL_SYNCING };
               setBusy(false);
               if (res.ok && res.data) {
                 router.push(`/coop/${res.data.coopSessionId}`);

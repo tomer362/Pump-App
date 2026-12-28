@@ -178,6 +178,9 @@ export function ExerciseAboutSheetBody({ exerciseId }: { exerciseId: string }) {
     getExerciseAboutAction(exerciseId).then((result) => {
       cache.current.set(exerciseId, result);
       if (live) setData(result);
+    }, () => {
+      // Not cached: the next hold asks again.
+      if (live) setData(null);
     });
     return () => {
       live = false;

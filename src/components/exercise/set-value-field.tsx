@@ -2,7 +2,7 @@
 
 import { Minus, Plus } from "lucide-react";
 import type { SetColumn } from "@/components/workout/set-row";
-import { sanitizeDecimalInput } from "@/lib/set-input";
+import { sanitizeDecimalInput, selectSoon } from "@/lib/set-input";
 import { cn, haptic, kgToLb, lbToKg } from "@/lib/utils";
 
 /**
@@ -86,7 +86,7 @@ export function Field({
           placeholder="0"
           onFocus={(e) => {
             const el = e.currentTarget;
-            requestAnimationFrame(() => el.select());
+            selectSoon(el);
           }}
           onChange={(e) => onChange(sanitizeDecimalInput(e.target.value, integer))}
           onKeyDown={(e) => {

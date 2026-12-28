@@ -53,6 +53,26 @@ const {
 } = await import("@/lib/actions/workout");
 const { cleanup, makeExercise, makeUser } = await import("./helpers");
 
+describe("a double tap on Start", () => {
+  let userId = "";
+  beforeAll(async () => {
+    userId = await makeUser();
+    actingUserId = userId;
+  });
+  afterAll(async () => {
+    await cleanup([userId], []);
+  });
+
+  it("opens one workout, and both taps land on it", async () => {
+    for (let round = 0; round < 5; round++) {
+      const started = await Promise.all([startEmptyWorkout(), startEmptyWorkout()]);
+      const ids = started.map((r) => (r.ok ? r.data!.workoutId : r.error));
+      expect(ids[0]).toBe(ids[1]);
+      await db.delete(workout).where(eq(workout.id, ids[0]));
+    }
+  });
+});
+
 describe("a finished workout's rows stay the ones it was counted from", () => {
   let userId = "";
   let exerciseId = "";

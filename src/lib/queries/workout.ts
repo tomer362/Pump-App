@@ -121,6 +121,8 @@ export type FullWorkout = {
   totalReps: number;
   durationSeconds: number;
   prCount: number;
+  /** See `workout.revision` in the schema. */
+  revision: number;
   exercises: WorkoutExerciseRow[];
 };
 
@@ -211,6 +213,9 @@ export async function getFullWorkout(
     totalReps: w.totalReps,
     durationSeconds: w.durationSeconds,
     prCount: w.prCount,
+    // From the first read, so it can only be older than the rows below it —
+    // which costs a redundant snapshot, where newer would hide one.
+    revision: w.revision,
     exercises: wes.map((r) => ({
       ...r,
       sets: byWe.get(r.id) ?? [],

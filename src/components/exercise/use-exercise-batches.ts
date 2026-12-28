@@ -17,6 +17,8 @@ import type {
   ExerciseScope,
 } from "@/lib/queries/exercise";
 import type { Equipment, Muscle } from "@/lib/db/schema";
+import { searchOfflineLibrary } from "@/lib/offline-library";
+import { getSyncStatus } from "@/lib/workout-sync";
 
 export type ExerciseBatchFilters = {
   query?: string;
@@ -47,6 +49,33 @@ type Loaded = {
  * and the sentinel would spend a round trip per batch climbing back to it. The
  * rows are already on the client; keeping them costs no query at all.
  * -------------------------------------------------------------------------- */
+
+/** Before the phone's own copy answers instead. Nothing refuses a request on
+ *  one bar of signal; it just never comes back. */
+const PATIENCE_MS = 4000;
+
+/** The opening batch, from the server or else from this phone. */
+async function openingBatch(
+  filters: ExerciseBatchFilters,
+): Promise<{ batch: ExerciseBatch; offline: boolean }> {
+  const copy = () => {
+    const batch = searchOfflineLibrary(filters);
+    return batch && { batch, offline: true };
+  };
+  if (navigator.onLine === false || getSyncStatus().offline) {
+    const kept = copy();
+    if (kept) return kept;
+  }
+  const asked = searchExerciseBatchAction({ ...filters }).then((batch) => ({
+    batch,
+    offline: false,
+  }));
+  const late = new Promise<null>((resolve) =>
+    window.setTimeout(resolve, PATIENCE_MS, null),
+  );
+  const first = await Promise.race([asked, late]).catch(() => null);
+  return first ?? copy() ?? asked;
+}
 
 function snapshotKey(persistKey: string) {
   return `${LIST_STORAGE_PREFIX}${currentKeys().routeKey}::batches:${persistKey}`;
@@ -147,6 +176,8 @@ export function useExerciseBatches(
   }));
   const [loadingMore, setLoadingMore] = useState(false);
   const [nonce, setNonce] = useState(0);
+  /** The filters whose request failed, with no copy to fall back on. */
+  const [failedFor, setFailedFor] = useState<string | null>(null);
 
   /**
    * Whose rows the current `loaded` can be trusted to be — the server-rendered
@@ -197,12 +228,21 @@ export function useExerciseBatches(
     }
     const id = ++request.current;
     const timer = window.setTimeout(async () => {
-      const batch = await searchExerciseBatchAction({ ...filtersRef.current });
+      let answer: Awaited<ReturnType<typeof openingBatch>>;
+      try {
+        answer = await openingBatch(filtersRef.current);
+      } catch {
+        if (request.current === id) setFailedFor(signature);
+        return;
+      }
+      const { batch, offline } = answer;
       // A slower earlier request must never overwrite a newer one's rows.
       if (request.current !== id) return;
+      setFailedFor(null);
       // Fresh rows outrank a snapshot for every filter from here on.
       snapshot.current = null;
-      trusted.current = signature;
+      // The phone's copy is a stand-in: ask again next time this opens.
+      trusted.current = offline ? null : signature;
       setLoaded({
         key: signature,
         recent: batch.recent ?? [],
@@ -228,10 +268,22 @@ export function useExerciseBatches(
     // Read the opening-batch token, so a filter change mid-scroll — which
     // bumps it — makes this batch land as stale and be ignored.
     const id = request.current;
-    const batch = await searchExerciseBatchAction({
-      ...filtersRef.current,
-      after: current.cursor,
-    });
+    let batch: ExerciseBatch;
+    try {
+      batch = await searchExerciseBatchAction({
+        ...filtersRef.current,
+        after: current.cursor,
+      });
+    } catch {
+      // Held as in flight for a while rather than released at once: the effect
+      // below pulls for as long as the sentinel is in view, and with no signal
+      // that is a request loop.
+      window.setTimeout(() => {
+        inFlight.current = false;
+        setLoadingMore(false);
+      }, PATIENCE_MS);
+      return;
+    }
     inFlight.current = false;
     setLoadingMore(false);
     if (request.current !== id) return;
@@ -245,6 +297,14 @@ export function useExerciseBatches(
       };
     });
   }, []);
+
+  // Back in signal with nothing to show: ask again without being told to.
+  useEffect(() => {
+    if (failedFor == null) return;
+    const retry = () => setNonce((n) => n + 1);
+    window.addEventListener("online", retry);
+    return () => window.removeEventListener("online", retry);
+  }, [failedFor]);
 
   /**
    * Sentinel. `rootMargin` is what makes this feel instant rather than
@@ -295,6 +355,8 @@ export function useExerciseBatches(
     rest: loaded.rest,
     imported: loaded.imported,
     loading,
+    /** The request failed and there is nothing kept on this phone. */
+    failed: loading && failedFor === signature,
     loadingMore,
     /** Everything the current filters can return is on screen. */
     exhausted: loaded.cursor == null,

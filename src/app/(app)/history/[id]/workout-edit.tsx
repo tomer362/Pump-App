@@ -26,6 +26,7 @@ import {
 import type { ExerciseListItem } from "@/lib/queries/exercise";
 import { cn, haptic } from "@/lib/utils";
 import { SetEditSheet } from "./set-edit-sheet";
+import { selectSoon } from "@/lib/set-input";
 
 // Behind a dynamic import, as on the workout screen: the library is the
 // heaviest thing on this page and almost nobody opens it here.
@@ -206,7 +207,7 @@ function DetailsSheet({
               inputMode="numeric"
               onFocus={(e) => {
                 const el = e.currentTarget;
-                requestAnimationFrame(() => el.select());
+                selectSoon(el);
               }}
               onChange={(e) => setMinutes(e.target.value.replace(/\D/g, ""))}
               className={cn(INPUT, "num mt-1.5 text-center font-bold")}

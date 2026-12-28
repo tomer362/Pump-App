@@ -70,6 +70,15 @@ export function ExerciseForm({
   async function submit() {
     setSaving(true);
     setError(null);
+    try {
+      await save();
+    } catch {
+      setError("Couldn't save. Check your connection and try again.");
+      setSaving(false);
+    }
+  }
+
+  async function save() {
     const fields = {
       name,
       primaryMuscle: muscle,

@@ -465,6 +465,11 @@ export const workout = pgTable(
     durationSeconds: integer("duration_seconds").default(0).notNull(),
     prCount: integer("pr_count").default(0).notNull(),
     coopSessionId: uuid("coop_session_id"),
+    // Goes up with every batch of live changes. It is how a phone tells whether
+    // the copy it is holding is older than the server's — a page out of a cache
+    // carries the number it was rendered at — and how the server tells that
+    // somebody else has written since that phone last synced.
+    revision: integer("revision").default(0).notNull(),
   },
   (t) => [
     index("workout_user_started_idx").on(t.userId, t.startedAt),
@@ -543,6 +548,28 @@ export const workoutSet = pgTable(
     estimated1rm: real("estimated_1rm"),
   },
   (t) => [index("workout_set_parent_idx").on(t.workoutExerciseId)],
+);
+
+/**
+ * How far each device's queue of live changes has been applied.
+ *
+ * A phone in a basement gym resends whatever it never got an answer for, and
+ * "never got an answer" includes the batches that *were* saved. The row is
+ * written in the same transaction as the changes it counts, so a resend is
+ * skipped, and so is a stalled old request that finally arrives after newer
+ * ones — which would otherwise put last minute's reps back over this one's.
+ */
+export const workoutSyncCursor = pgTable(
+  "workout_sync_cursor",
+  {
+    workoutId: uuid("workout_id")
+      .notNull()
+      .references(() => workout.id, { onDelete: "cascade" }),
+    /** Minted by the phone, once per workout. Not a user or device identity. */
+    clientId: uuid("client_id").notNull(),
+    lastSeq: integer("last_seq").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.workoutId, t.clientId] })],
 );
 
 /* ==========================================================================

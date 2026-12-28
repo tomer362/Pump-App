@@ -4,6 +4,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { Avatar } from "@/components/ui/primitives";
 import { getCoopSnapshot, type CoopSnapshot } from "@/lib/actions/coop";
+import { getSyncStatus, isOffline } from "@/lib/workout-sync";
+import { showToast } from "@/components/ui/toast";
 import { cn, formatDuration } from "@/lib/utils";
 
 const POLL_MS = 3000;
@@ -34,6 +36,9 @@ export function CoopStrip({
 
   const poll = useCallback(async () => {
     if (inFlight.current || document.visibilityState !== "visible") return;
+    // Server actions queue behind each other, so a poll hung on a dead
+    // connection would hold up everything after it.
+    if (getSyncStatus().offline || navigator.onLine === false) return;
     inFlight.current = true;
     try {
       const next = await getCoopSnapshot(initial.id);
@@ -64,6 +69,11 @@ export function CoopStrip({
     <div className="hairline-t flex items-center gap-2 overflow-x-auto px-3 py-1.5 scrollbar-none">
       <Link
         href={`/coop/${snapshot.id}`}
+        onClick={(e) => {
+          if (!isOffline()) return;
+          e.preventDefault();
+          showToast("The co-op room needs a connection.", "info");
+        }}
         className="press text-text-3 shrink-0 text-[10px] font-bold tracking-[0.1em] uppercase"
       >
         Co-op

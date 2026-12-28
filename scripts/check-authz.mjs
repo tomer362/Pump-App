@@ -173,6 +173,40 @@ async function postAction(page, url, actionId, args) {
   );
 }
 
+/** Send changes to a live workout the way the workout screen does. */
+async function sync(page, { userId, workoutId, ops, type = "application/json" }) {
+  const at = Date.now();
+  const res = await page.evaluate(
+    async ([payload, contentType]) => {
+      const r = await fetch("/api/workout/sync", {
+        method: "POST",
+        headers: { "Content-Type": contentType },
+        body: JSON.stringify(payload),
+      });
+      return { status: r.status, body: await r.text() };
+    },
+    [
+      {
+        v: 1,
+        userId,
+        workoutId,
+        clientId: crypto.randomUUID(),
+        now: at,
+        baseRevision: 0,
+        ops: ops.map((op, i) => ({ seq: i + 1, op: { at, ...op } })),
+      },
+      type,
+    ],
+  );
+  let json = null;
+  try {
+    json = JSON.parse(res.body);
+  } catch {
+    /* Left null, and every check on it fails. */
+  }
+  return { ...res, json };
+}
+
 function check(label, passed, detail = "") {
   checks++;
   console.log(`  ${passed ? "ok  " : "FAIL"} ${label}${detail ? ` — ${detail}` : ""}`);
@@ -830,13 +864,13 @@ try {
     afterHtml.includes(customName) && !afterHtml.includes("Hijacked"),
   );
 
-  // 8. The set mutations take caller-supplied set ids and are the hot path of
-  //    the workout screen — `updateSets` writes several rows at once, so a
-  //    missing owner scope there would let anyone rewrite a stranger's log in
-  //    one request. A adds an exercise to their live workout; B fires both
-  //    mutations at the resulting set id. Neither returns an error for a row
-  //    it doesn't own (the ownership join simply matches nothing), so the
-  //    check that means anything is that A's set is untouched afterwards.
+  // 8. Every change to a live workout goes through one endpoint, and the
+  //    caller names the workout, its owner, and every row in it. (The per-set
+  //    actions in `actions/workout.ts` aren't reachable: nothing client-side
+  //    imports them, so Next doesn't register them.) A adds an exercise to
+  //    their live workout; B goes after it three ways. Rows that aren't in the
+  //    caller's workout simply match nothing, so the check that means anything
+  //    is that A's set is untouched afterwards.
   await a.page.goto(`${BASE}/workout/${workoutId}`, { waitUntil: "networkidle" });
   await a.page.getByRole("button", { name: /^Add exercise$/ }).click();
   await a.page.waitForTimeout(400);
@@ -855,32 +889,6 @@ try {
     "could not read a set id off A's workout screen",
   );
 
-  const setActions = actionIdsFromManifest("src/lib/actions/workout.ts", [
-    "updateSet",
-    "updateSets",
-  ]);
-  requireFixture(
-    setActions.size === 2,
-    `expected 2 set-mutation action ids in the dev manifest, found ${setActions.size}`,
-  );
-  for (const [name, id] of setActions) {
-    const args =
-      name === "updateSets"
-        ? [[victimSetId], { weightKg: 999, reps: 99 }]
-        : [victimSetId, { weightKg: 999, reps: 99 }];
-    const res = await postAction(b.page, `${BASE}/feed`, id, args);
-    const ran = !/Failed to find Server Action/i.test(res.body);
-    check(
-      `${name} runs but writes nothing for another user's set`,
-      ran,
-      ran ? "" : "INCONCLUSIVE: action did not run",
-    );
-  }
-
-  // The exercise-level swap takes a caller-supplied workout-exercise id *and*
-  // an exercise id, so it needs both scopes: A's block must not be replaceable
-  // by B, and the replacement itself must come from the library B is allowed
-  // to see. B fires it at A's block with A's private custom exercise.
   const victimBlockId = await a.page
     .locator("[data-block-id]")
     .first()
@@ -890,36 +898,107 @@ try {
     Boolean(victimBlockId),
     "could not read an exercise-block id off A's workout screen",
   );
+  const idOf = async (who) => {
+    const id = await who.page.evaluate(
+      async () => (await (await fetch("/api/auth/get-session")).json())?.user?.id,
+    );
+    requireFixture(Boolean(id), "could not read a signed-in user's own id");
+    return id;
+  };
+  const [aId, bId] = [await idOf(a), await idOf(b)];
+  const overwrite = {
+    t: "set.patch",
+    setIds: [victimSetId],
+    patch: { weightKg: 999, reps: 99, completed: true },
+  };
+  const readsAsWorkout = (res) => /Bench Press|"snapshot":\{/.test(res.body);
+  // A may still have changes on the way; what follows counts on them landing.
+  await a.page.waitForFunction(
+    (id) => JSON.parse(localStorage.getItem(`pump.live.${id}`))?.pending.length === 0,
+    workoutId,
+  );
 
-  const [, replaceId] = [
-    ...actionIdsFromManifest("src/lib/actions/workout.ts", [
-      "replaceWorkoutExercise",
-    ]),
-  ][0] ?? [];
-  if (!replaceId) {
+  {
+    const res = await sync(b.page, { userId: aId, workoutId, ops: [overwrite] });
     check(
-      "replaceWorkoutExercise refuses another user's exercise block",
-      false,
-      "INCONCLUSIVE: could not resolve the action id — the probe did not run",
+      "sync refuses B claiming to be A",
+      res.json?.status === "wrong_user" && !readsAsWorkout(res),
+      res.body.slice(0, 120),
     );
-  } else {
-    const res = await postAction(b.page, `${BASE}/feed`, replaceId, [
-      victimBlockId,
-      customId,
-    ]);
-    const ran = !/Failed to find Server Action/i.test(res.body);
-    const refused = /Not found|Not signed in/.test(res.body);
+  }
+  {
+    const res = await sync(b.page, { userId: bId, workoutId, ops: [overwrite] });
     check(
-      "replaceWorkoutExercise refuses another user's exercise block",
-      ran && refused,
-      ran ? "" : "INCONCLUSIVE: action did not run",
+      "sync answers for a stranger's workout as if it didn't exist",
+      res.json?.status === "gone" && !readsAsWorkout(res),
+      res.body.slice(0, 120),
     );
+  }
+  {
+    const res = await sync(b.page, {
+      userId: bId,
+      workoutId,
+      ops: [overwrite],
+      type: "text/plain",
+    });
+    check("sync takes nothing a cross-site form could send", res.status === 415);
+  }
+
+  // From inside a workout that really is B's, at rows that aren't.
+  const startId = actionIdsFromManifest("src/lib/actions/workout.ts", [
+    "startEmptyWorkout",
+  ]).get("startEmptyWorkout");
+  requireFixture(Boolean(startId), "startEmptyWorkout is not in the dev manifest");
+  const own = await postAction(b.page, `${BASE}/start`, startId, []);
+  const ownId = own.body.match(/"workoutId"\s*:\s*"([0-9a-f-]{36})"/)?.[1];
+  requireFixture(Boolean(ownId), `B could not start a workout: ${own.body.slice(0, 200)}`);
+  {
+    const values = { weightKg: 999, reps: 99, seconds: null, distanceM: null, targetRpe: null, restSeconds: null };
+    const custom = {
+      id: customId,
+      name: "Hijacked",
+      primaryMuscle: "chest",
+      equipment: "barbell",
+      trackingType: "weight_reps",
+    };
+    const res = await sync(b.page, {
+      userId: bId,
+      workoutId: ownId,
+      ops: [
+        overwrite,
+        { t: "set.add", blockId: victimBlockId, setId: crypto.randomUUID(), values },
+        { t: "block.settings", blockId: victimBlockId, patch: { notes: "Hijacked" } },
+        { t: "block.replace", blockId: victimBlockId, exercise: custom, keepValues: true },
+        {
+          t: "block.add",
+          items: [
+            {
+              blockId: crypto.randomUUID(),
+              setId: crypto.randomUUID(),
+              restSeconds: null,
+              exercise: custom,
+            },
+          ],
+        },
+        // Destructive last, so one that worked can't hide the ones above it.
+        { t: "set.remove", setId: victimSetId },
+        { t: "block.remove", blockId: victimBlockId },
+      ],
+    });
+    check(
+      "sync adds nothing of A's to B's own workout",
+      res.json?.status === "ok" && res.json.snapshot?.doc.blocks.length === 0,
+      res.body.slice(0, 160),
+    );
+    await sync(b.page, { userId: bId, workoutId: ownId, ops: [{ t: "discard" }] });
   }
 
   await a.page.reload({ waitUntil: "networkidle" });
   check(
-    "A's exercise block survived B's replace probe",
-    (await a.page.content()).includes("Bench Press"),
+    "A's exercise block survived B's probes unchanged",
+    (await a.page.content()).includes("Bench Press") &&
+      !(await a.page.content()).includes("Hijacked") &&
+      (await a.page.locator("[data-set-id]").count()) === 1,
   );
   const setValue = await a.page
     .locator("[data-set-id]")
@@ -1012,28 +1091,30 @@ try {
   //     it is finished, its rows are what its counters describe — the set
   //     mutations refuse even for the owner.
   await a.page.goto(`${BASE}/workout/${workoutId}`, { waitUntil: "networkidle" });
-  const finishActions = actionIdsFromManifest("src/lib/actions/workout.ts", [
-    "finishWorkout",
-    "removeSet",
-    "addSet",
-  ]);
+  const finished = await sync(a.page, {
+    userId: aId,
+    workoutId,
+    ops: [
+      // Tick the one set so there is something to finish with.
+      {
+        t: "set.patch",
+        setIds: [victimSetId],
+        patch: { weightKg: 60, reps: 5, completed: true },
+      },
+      {
+        t: "finish",
+        options: {
+          shareToFeed: false,
+          caption: null,
+          photoUrl: null,
+          unfinishedSets: "keep",
+          tzOffsetMinutes: 0,
+        },
+      },
+    ],
+  });
   requireFixture(
-    finishActions.size === 3,
-    `expected 3 finish-path action ids in the dev manifest, found ${finishActions.size}`,
-  );
-  // Tick the one set so there is something to finish with.
-  await postAction(a.page, `${BASE}/feed`, setActions.get("updateSet"), [
-    victimSetId,
-    { weightKg: 60, reps: 5, completed: true },
-  ]);
-  const finished = await postAction(
-    a.page,
-    `${BASE}/feed`,
-    finishActions.get("finishWorkout"),
-    [workoutId, { shareToFeed: false, unfinishedSets: "keep" }],
-  );
-  requireFixture(
-    /"ok"\s*:\s*true/.test(finished.body),
+    finished.json?.status === "finished" && finished.json.summary?.totalSets === 1,
     `A could not finish the fixture workout: ${finished.body.slice(0, 200)}`,
   );
   // Content, not status: `/history/[id]` has a `loading.tsx`, so Next
@@ -1049,31 +1130,22 @@ try {
     `status ${privateRes.status()}`,
   );
   {
-    const res = await postAction(
-      a.page,
-      `${BASE}/feed`,
-      finishActions.get("removeSet"),
-      [victimSetId],
-    );
-    const ran = !/Failed to find Server Action/i.test(res.body);
+    const res = await sync(a.page, {
+      userId: aId,
+      workoutId,
+      ops: [{ t: "set.remove", setId: victimSetId }],
+    });
     check(
-      "removeSet refuses a set on a finished workout",
-      ran && /already finished/.test(res.body),
-      ran ? "" : "INCONCLUSIVE: action did not run",
+      "sync refuses changes to a finished workout, and counts them as lost",
+      res.json?.status === "finished" && res.json.lost === 1 && res.json.summary === null,
+      res.body.slice(0, 160),
     );
-  }
-  {
-    const res = await postAction(
-      a.page,
-      `${BASE}/feed`,
-      finishActions.get("addSet"),
-      [victimBlockId],
-    );
-    const ran = !/Failed to find Server Action/i.test(res.body);
+    await a.page.goto(`${BASE}/history/${workoutId}`, { waitUntil: "networkidle" });
     check(
-      "addSet refuses a block on a finished workout",
-      ran && /already finished/.test(res.body),
-      ran ? "" : "INCONCLUSIVE: action did not run",
+      "the finished workout kept its set",
+      // Kilograms or pounds: onboarding picks the unit from the browser.
+      /\b(60 kg|132\.3 lb)/.test(await a.page.locator("body").innerText()) &&
+        (await a.page.content()).includes("Bench Press"),
     );
   }
 

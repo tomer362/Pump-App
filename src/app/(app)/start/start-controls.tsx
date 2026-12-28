@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { Play, ArrowRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { startEmptyWorkout } from "@/lib/actions/workout";
+import { STILL_SYNCING, settleEndedWorkouts } from "@/lib/workout-sync";
 
 export function StartControls({
   activeWorkoutId,
@@ -40,7 +41,11 @@ export function StartControls({
           setLoading(true);
           setError(null);
           try {
-            const res = await startEmptyWorkout();
+            // The server allows one live session, and one finished without
+            // signal still counts until it hears about it.
+            const res = (await settleEndedWorkouts())
+              ? await startEmptyWorkout()
+              : { ok: false as const, error: STILL_SYNCING };
             if (res.ok && res.data) {
               router.push(`/workout/${res.data.workoutId}`);
               return;

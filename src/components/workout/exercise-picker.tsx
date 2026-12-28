@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import { Check, Loader2, Plus, Search, X } from "lucide-react";
 import { Sheet } from "@/components/ui/sheet";
@@ -17,6 +17,9 @@ import {
 // lazy import nested inside a lazily-loaded component it asked for a chunk the
 // bundler had not emitted.
 import { getReplacementSuggestionsAction } from "@/lib/actions/exercise-search";
+import { similarOffline } from "@/lib/offline-library";
+import { isOffline } from "@/lib/workout-sync";
+import { showToast } from "@/components/ui/toast";
 import { useLongPress } from "@/hooks/use-long-press";
 import type { ExerciseListItem } from "@/lib/queries/exercise";
 import { MUSCLES, EQUIPMENT } from "@/lib/db/schema";
@@ -92,6 +95,7 @@ export function ExercisePicker({
     rest,
     imported,
     loading,
+    failed,
     loadingMore,
     exhausted,
     sentinelRef,
@@ -117,7 +121,7 @@ export function ExercisePicker({
         if (live) setSuggestions({ for: replacingId, items });
       })
       .catch(() => {
-        /* Suggestions are a convenience; the search below still works. */
+        if (live) setSuggestions({ for: replacingId, items: similarOffline(replacingId) });
       });
     return () => {
       live = false;
@@ -145,6 +149,10 @@ export function ExercisePicker({
     [replacingId],
   );
 
+  // The rows behind the ticks. Kept as they are ticked, because the search that
+  // found one is usually gone by the time the next is found.
+  const pickedRows = useRef(new Map<string, ExerciseListItem>());
+
   // Held as the item rather than the id: the About sheet below is titled with
   // the name, and the row that was held is the only place this component has
   // it.
@@ -160,6 +168,7 @@ export function ExercisePicker({
   // not just a stale tick: the footer read "Replace exercise" and was live, so
   // one tap swapped in whatever was picked last time.
   const reset = useCallback(() => {
+    pickedRows.current.clear();
     setSelected([]);
     setInfoFor(null);
     setQuery("");
@@ -181,9 +190,9 @@ export function ExercisePicker({
 
   const confirm = useCallback(
     (ids: string[]) => {
-      // Resolved against every list this sheet has loaded, before `reset()`
-      // clears the search that produced them.
-      const byId = new Map<string, ExerciseListItem>();
+      // Resolved before `reset()` clears them. The lists on screen come second:
+      // they are what knows about an exercise created inline a moment ago.
+      const byId = new Map(pickedRows.current);
       for (const e of [
         ...(suggestions?.items ?? []),
         ...recent,
@@ -200,6 +209,16 @@ export function ExercisePicker({
     },
     [reset, onConfirm, suggestions, recent, rest, imported],
   );
+
+  // Asked before the form, not after filling it in: a new exercise is a row on
+  // the server, and the sets logged against it need that row to exist.
+  const create = () => {
+    if (isOffline()) {
+      showToast("Creating an exercise needs a connection. You can pick one from the list.", "info");
+      return;
+    }
+    setCreating(true);
+  };
 
   // The exercise being replaced is never a candidate to replace itself.
   const excludeId = single ? (replacing?.id ?? null) : null;
@@ -259,7 +278,7 @@ export function ExercisePicker({
               selected={selected.includes(e.id)}
               addedCount={alreadyIn?.[e.id] ?? 0}
               radio={single}
-              onToggle={() => toggle(e.id)}
+              onToggle={() => toggle(e)}
               onLongPress={() => setInfoFor(e)}
             />
           ))}
@@ -268,8 +287,9 @@ export function ExercisePicker({
     </>
   ) : null;
 
-  function toggle(id: string) {
+  function toggle({ id, ...row }: ExerciseListItem) {
     haptic.light();
+    pickedRows.current.set(id, { id, ...row });
     // In replace mode the choice is exclusive — tapping another row moves the
     // selection rather than adding to it.
     if (single) return setSelected((s) => (s[0] === id ? [] : [id]));
@@ -299,7 +319,7 @@ export function ExercisePicker({
               size="sm"
               variant="solid"
               aria-label="Create custom exercise"
-              onClick={() => setCreating(true)}
+              onClick={create}
             >
               <Plus className="size-4" />
               New
@@ -404,7 +424,11 @@ export function ExercisePicker({
               </p>
             </div>
 
-            {loading && empty ? (
+            {failed && empty ? (
+              <p className="text-text-3 px-4 py-10 text-center text-[14px]">
+                Couldn&apos;t load the exercises. Check your connection.
+              </p>
+            ) : loading && empty ? (
               <p className="text-text-3 py-10 text-center text-[14px]">
                 Loading…
               </p>
@@ -419,7 +443,7 @@ export function ExercisePicker({
                   <Button
                     variant="outline"
                     className="mt-4"
-                    onClick={() => setCreating(true)}
+                    onClick={create}
                   >
                     <Plus className="size-4" />
                     Create &ldquo;{query || "custom exercise"}&rdquo;
@@ -437,7 +461,7 @@ export function ExercisePicker({
                         selected={selected.includes(e.id)}
                         addedCount={alreadyIn?.[e.id] ?? 0}
                         radio={single}
-                        onToggle={() => toggle(e.id)}
+                        onToggle={() => toggle(e)}
                         onLongPress={() => setInfoFor(e)}
                       />
                     ))}
@@ -452,7 +476,7 @@ export function ExercisePicker({
                         selected={selected.includes(e.id)}
                         addedCount={alreadyIn?.[e.id] ?? 0}
                         radio={single}
-                        onToggle={() => toggle(e.id)}
+                        onToggle={() => toggle(e)}
                         onLongPress={() => setInfoFor(e)}
                       />
                     ))}
@@ -472,7 +496,7 @@ export function ExercisePicker({
                       selected={selected.includes(e.id)}
                       addedCount={alreadyIn?.[e.id] ?? 0}
                       radio={single}
-                      onToggle={() => toggle(e.id)}
+                      onToggle={() => toggle(e)}
                       onLongPress={() => setInfoFor(e)}
                     />
                   ))}

@@ -45,54 +45,60 @@ import { RpePicker } from "./rpe-picker";
 import { RestPicker } from "./rest-picker";
 import { RestTimerBar, useRestTimer } from "./rest-timer";
 import { useTransient } from "@/hooks/use-transient";
-import { showToast, watchAction } from "@/components/ui/toast";
+import { showToast } from "@/components/ui/toast";
 import { alignPrevious } from "@/lib/set-input";
 import { isAssistedTracking } from "@/lib/tracking";
 import { useScrollWatch } from "@/hooks/use-scroll-watch";
 import { centreOffset, getScroller } from "@/lib/scroll-memory";
 import { FinishSheet } from "./finish-sheet";
+import { SyncBadge } from "./sync-badge";
 import { CoopStrip } from "./coop-strip";
 import type { CoopSnapshot } from "@/lib/actions/coop";
 import { Elapsed } from "@/components/ui/elapsed";
 import { useKeyboardInset } from "@/hooks/use-keyboard-inset";
 import { useLongPress } from "@/hooks/use-long-press";
 import { useWorkoutActivity } from "@/hooks/use-workout-activity";
-import { endWorkoutActivity } from "@/lib/workout-activity";
-import { markWorkoutEnded } from "@/lib/ended-workouts";
+import { useLiveWorkout } from "@/hooks/use-live-workout";
 import { usePumpJam } from "./pump-jam";
 import { RestAlertPrompt } from "./rest-alert-prompt";
 import {
-  addSet,
-  addExercisesToWorkout,
-  discardWorkout,
-  removeSet,
-  removeWorkoutExercise,
-  reorderWorkoutExercises,
-  replaceWorkoutExercise,
-  updateSet,
-  updateSets,
-  updateWorkoutExerciseSettings,
-  updateWorkoutMeta,
-} from "@/lib/actions/workout";
+  getExercisesByIdsAction,
+  getOfflineLibraryAction,
+} from "@/lib/actions/exercise-search";
+import { refreshOfflineLibrary } from "@/lib/offline-library";
 import { setCoopResting } from "@/lib/actions/coop";
 import type { FullWorkout } from "@/lib/queries/workout";
+import type { ExerciseListItem } from "@/lib/queries/exercise";
+import {
+  canKeepValues,
+  localSummary,
+  type FinishOptions,
+  type LiveBlock,
+  type LiveExercise,
+} from "@/lib/workout-ops";
+import { newId, readRecord } from "@/lib/workout-outbox";
+import { endLocally, isOffline, settleEndedWorkouts } from "@/lib/workout-sync";
+import { rememberWorkoutPage } from "@/lib/workout-page-cache";
 import { cn, estimate1RM, formatDuration, formatWeight, haptic } from "@/lib/utils";
 import type { SetType } from "@/lib/db/schema";
 import { prescribedToken } from "@/lib/rpe";
 import { hasLoadablePlates } from "@/lib/equipment";
 import { DUR, EASE_OUT_QUART, REDUCED, SPRING } from "@/lib/motion";
 
-// All three open from a tap and none of them is on screen when the workout
-// mounts — the one screen where the first paint is a sweaty thumb waiting.
-const ExercisePicker = dynamic(() =>
-  import("./exercise-picker").then((m) => m.ExercisePicker),
-);
-const PlateCalculator = dynamic(() =>
-  import("./plate-calculator").then((m) => m.PlateCalculator),
-);
-const IntervalRunner = dynamic(() =>
-  import("./interval-runner").then((m) => m.IntervalRunner),
-);
+// None of these is on screen when the workout mounts — the one screen where the
+// first paint is a sweaty thumb waiting. They are fetched quietly afterwards
+// all the same (`warmUp`), because a tap in a basement can't fetch anything.
+const loadPicker = () => import("./exercise-picker");
+const loadPlates = () => import("./plate-calculator");
+const loadInterval = () => import("./interval-runner");
+const loadEnded = () => import("./workout-ended");
+
+const ExercisePicker = dynamic(() => loadPicker().then((m) => m.ExercisePicker));
+const PlateCalculator = dynamic(() => loadPlates().then((m) => m.PlateCalculator));
+const IntervalRunner = dynamic(() => loadInterval().then((m) => m.IntervalRunner));
+const WorkoutEnded = dynamic(() => loadEnded().then((m) => m.WorkoutEnded), {
+  loading: () => <div className="bg-bg fixed inset-0 z-[60]" />,
+});
 
 /**
  * Rows and exercises appearing and leaving. Duration-based rather than a
@@ -113,26 +119,7 @@ const LIST_TRANSITION = {
  */
 const BOTTOM_CHROME = 88;
 
-type Block = {
-  id: string;
-  exerciseId: string;
-  name: string;
-  primaryMuscle: string;
-  equipment: string;
-  trackingType: string;
-  notes: string | null;
-  restSeconds: number | null;
-  supersetGroup: string | null;
-  intervalWorkSeconds: number | null;
-  intervalRestSeconds: number | null;
-  previous: {
-    weightKg: number | null;
-    reps: number | null;
-    seconds: number | null;
-    setType: string;
-  }[];
-  sets: SetDraft[];
-};
+type Block = LiveBlock;
 
 /**
  * The sets on a block that hold something somebody put there — a number typed
@@ -156,16 +143,7 @@ function loggedSets(block: Block) {
   );
 }
 
-export function WorkoutScreen({
-  workout,
-  unit,
-  currentUserId,
-  defaultRestSeconds,
-  current1rm,
-  muscleWeekSets,
-  coop,
-  uploadsEnabled,
-}: {
+type ScreenProps = {
   workout: FullWorkout;
   unit: "kg" | "lb";
   currentUserId: string;
@@ -182,6 +160,90 @@ export function WorkoutScreen({
   coop: CoopSnapshot | null;
   /** False when the deployment has no Blob store — then no photo control. */
   uploadsEnabled: boolean;
+};
+
+/**
+ * Which of the two screens this is: the workout, or how it ended.
+ *
+ * Nothing here waits on the network. The session lives in this phone's own
+ * record (`useLiveWorkout`), so it can be logged, reloaded and finished with no
+ * signal at all and catches up later.
+ */
+export function WorkoutScreen(props: ScreenProps) {
+  const { workout, currentUserId, unit } = props;
+  const live = useLiveWorkout(workout, currentUserId);
+  // With signal, the summary waits the moment it takes the server to say what
+  // was a record, so it arrives whole. Without, it doesn't wait.
+  const [holding, setHolding] = useState(false);
+
+  const end = useCallback(
+    async (how: { finish: FinishOptions } | "discard") => {
+      const at = Date.now();
+      setHolding(true);
+      if (how === "discard") {
+        endLocally(workout.id, { t: "discard", at }, { kind: "discard", at, synced: false });
+      } else {
+        const startedAt = readRecord(workout.id)?.startedAt ?? workout.startedAt.getTime();
+        endLocally(
+          workout.id,
+          { t: "finish", at, options: how.finish },
+          {
+            kind: "finish",
+            at,
+            local: localSummary(live.current(), startedAt, at, how.finish.unfinishedSets),
+            synced: null,
+          },
+        );
+      }
+      await settleEndedWorkouts();
+      setHolding(false);
+    },
+    [workout, live],
+  );
+
+  if (live.ending && !holding) {
+    return <WorkoutEnded workoutId={workout.id} ending={live.ending} unit={unit} />;
+  }
+  return <LiveScreen {...props} live={live} onEnd={end} />;
+}
+
+/** Tell the room about a rest. Never queued: a rest clock that arrives late is
+ *  a false one, and the next poll corrects a missing one. */
+function publishRest(coopSessionId: string | null, seconds: number | null) {
+  if (!coopSessionId || isOffline()) return;
+  void setCoopResting(coopSessionId, seconds).catch(() => undefined);
+}
+
+/** For the links off this screen, which a dead connection would turn into the
+ *  browser's own error page. */
+function blockedOffline() {
+  if (!isOffline()) return false;
+  showToast("That needs a connection. Your workout is saved on this phone.", "info");
+  return true;
+}
+
+const toLiveExercise = (e: ExerciseListItem): LiveExercise => ({
+  id: e.id,
+  name: e.name,
+  primaryMuscle: e.primaryMuscle,
+  equipment: e.equipment,
+  trackingType: e.trackingType,
+});
+
+function LiveScreen({
+  workout,
+  unit,
+  currentUserId,
+  defaultRestSeconds,
+  current1rm,
+  muscleWeekSets,
+  coop,
+  uploadsEnabled,
+  live,
+  onEnd,
+}: ScreenProps & {
+  live: ReturnType<typeof useLiveWorkout>;
+  onEnd: (how: { finish: FinishOptions } | "discard") => Promise<void>;
 }) {
   const router = useRouter();
   // Pan-invariant: typing re-reveals the caret, which pans the page, and a
@@ -189,61 +251,31 @@ export function WorkoutScreen({
   const keyboardInset = useKeyboardInset({ panAware: false });
   // Scoped to this workout so a stale timer from another session is ignored.
   const timer = useRestTimer(workout.id);
-  // The latest rest, for callbacks that settle after the render that made them
-  // (a failed write): `timer.state` in their closure is the rest before theirs.
-  const restNow = useRef(timer.state);
-  useEffect(() => {
-    restNow.current = timer.state;
-  }, [timer.state]);
-
-  const [blocks, setBlocks] = useState<Block[]>(() =>
-    workout.exercises.map(toBlock),
-  );
-  const [name, setName] = useState(workout.name);
-  const [note, setNote] = useState(workout.note ?? "");
+  const { doc, entered, commit, type, current } = live;
+  const { blocks, name } = doc;
 
   /**
-   * The exercise whose set was ticked most recently — see `nextTarget`. Seeded
-   * from the logged times rather than starting empty, so a mid-superset reload
-   * doesn't forget which half of the rotation you're on.
+   * The exercise whose set was ticked most recently — see `nextTarget`. Until
+   * something is ticked here it is read off the logged times, so a mid-superset
+   * reload doesn't forget which half of the rotation you're on.
    */
-  const [lastBlockId, setLastBlockId] = useState<string | null>(() =>
-    lastWorkedBlock(workout),
-  );
+  const [tickedBlockId, setTickedBlockId] = useState<string | null>(null);
+  const loggedBlockId = useMemo(() => lastWorkedBlock(entered.blocks), [entered]);
+  const lastBlockId = tickedBlockId ?? loggedBlockId;
 
-  // `workout` is the RSC payload from whichever load produced this mount.
-  // None of the per-set actions call `revalidatePath` (see the comment on
-  // `addExercisesToWorkout` below), so the Router Cache keeps serving the
-  // payload from first load even after the DB has moved on. Tapping the
-  // exercise name navigates away and back, remounting this component with
-  // that same stale `workout` — which would otherwise re-seed `blocks` over
-  // whatever the lifter just typed. `seededFrom` is the payload useState()
-  // already seeded from; `reseeded` caps the correction to once per mount so
-  // a second navigation can't seed twice; `dirty` refuses the correction
-  // entirely once the user has touched anything, so a slow refresh landing
-  // after they've resumed editing doesn't clobber the new edits with the
-  // stale ones it fetched.
-  const seededFrom = useRef(workout);
-  const reseeded = useRef(false);
-  const dirty = useRef(false);
-
-  // Ask Next for a fresh RSC payload the moment this screen mounts. This is
-  // the only re-seed trigger — see the ref block above.
+  // Everything this screen can open, fetched while there is a connection to
+  // fetch it with, and then a copy of the page itself for a reload without one.
   useEffect(() => {
-    router.refresh();
-  }, [router]);
-
-  useEffect(() => {
-    if (workout === seededFrom.current || reseeded.current || dirty.current) {
-      return;
-    }
-    reseeded.current = true;
-    seededFrom.current = workout;
-    setLastBlockId(lastWorkedBlock(workout));
-    setBlocks(workout.exercises.map(toBlock));
-    setName(workout.name);
-    setNote(workout.note ?? "");
-  }, [workout]);
+    const id = window.setTimeout(() => {
+      void Promise.all([loadPicker(), loadPlates(), loadInterval(), loadEnded()])
+        .then(() => rememberWorkoutPage(workout.id))
+        .catch(() => undefined);
+      void refreshOfflineLibrary(currentUserId, getOfflineLibraryAction).catch(
+        () => undefined,
+      );
+    }, 2500);
+    return () => window.clearTimeout(id);
+  }, [workout.id, currentUserId]);
 
   const [picking, setPicking] = useState(false);
   const [finishing, setFinishing] = useState(false);
@@ -266,8 +298,7 @@ export function WorkoutScreen({
    */
   const [replaceAsk, setReplaceAsk] = useState<{
     blockId: string;
-    exerciseId: string;
-    name: string;
+    exercise: LiveExercise;
     count: number;
   } | null>(null);
   const [typeMenuFor, setTypeMenuFor] = useState<{ blockId: string; setId: string } | null>(null);
@@ -311,16 +342,6 @@ export function WorkoutScreen({
       bestByExercise.current[id] = Math.max(bestByExercise.current[id] ?? 0, value);
     }
   }, [current1rm]);
-
-  /**
-   * The live fill in progress: the cell driving it, the field, and the sets it
-   * has written so far. See `patchSet` for why the run has to be remembered.
-   */
-  const fillRun = useRef<{
-    setId: string;
-    field: (typeof FILLABLE)[number];
-    ids: string[];
-  } | null>(null);
 
   const totals = useMemo(() => {
     let volume = 0;
@@ -374,7 +395,7 @@ export function WorkoutScreen({
   }, [blocks]);
 
   /* ---------------------------------------------------------------------- */
-  /* Mutations — optimistic locally, persisted in the background.            */
+  /* Mutations — each one a change queued on this phone. See `useLiveWorkout`. */
   /* ---------------------------------------------------------------------- */
 
   const patchSet = useCallback(
@@ -384,103 +405,42 @@ export function WorkoutScreen({
       patch: Partial<SetDraft>,
       opts?: { fill?: boolean; local?: boolean },
     ) => {
-      dirty.current = true;
-      const local = opts?.local === true;
-      const field = FILLABLE.find((f) => f in patch);
-
-      // The run only carries within one uninterrupted typing session. After
-      // the first keystroke of "100" the sets below hold 1, so they are no
-      // longer empty and the fill would stop dead on the "0" — for as long as
-      // this run owns them they count as empty again. A different cell, or a
-      // committed value, ends the run: editing a set later must not rewrite
-      // the ones under it, which is the rule the commit-time fill was built on.
-      const run = fillRun.current;
-      const owned =
-        field && run && run.setId === setId && run.field === field ? run.ids : [];
-
-      const source = owned.length
-        ? blocks.map((b) =>
-            b.id !== blockId
-              ? b
-              : {
-                  ...b,
-                  sets: b.sets.map((s) =>
-                    owned.includes(s.id) ? { ...s, [field!]: null } : s,
-                  ),
-                },
-          )
-        : blocks;
-
       // Typing a weight or a rep count carries it down the sets below, which
       // is how a straight-across working set gets logged in one entry instead
       // of four. It stops at the first set that already has a number for that
       // field, is completed, or is a warm-up — so editing one set later never
       // rewrites the ones under it, and a working weight never lands on a
       // warm-up.
-      const ids = opts?.fill
-        ? [setId, ...fillTargets(source, blockId, setId, patch)]
-        : // Clearing the cell mid-run empties what the run filled, rather than
-          // stranding them on a value the lifter has just deleted.
-          [setId, ...owned];
+      //
+      // Asked of what has been *entered*, never of what is on screen: after the
+      // first keystroke of "100" the sets below show 1, and a fill that took
+      // those for real values would stop dead on the "0".
+      const blocks = current().blocks;
+      const setIds = [
+        setId,
+        ...(opts?.fill ? fillTargets(blocks, blockId, setId, patch) : []),
+      ];
 
-      if (!local || !field) fillRun.current = null;
-      else if (opts?.fill) fillRun.current = { setId, field, ids: ids.slice(1) };
-      else if (owned.length) fillRun.current = { setId, field, ids: owned };
-      else fillRun.current = null;
+      // A keystroke only draws. Leaving the cell is what makes it a change.
+      if (opts?.local) return type({ setIds, patch });
 
-      setBlocks((prev) =>
-        prev.map((b) =>
-          b.id !== blockId
-            ? b
-            : {
-                ...b,
-                sets: b.sets.map((s) =>
-                  ids.includes(s.id) ? { ...s, ...patch } : s,
-                ),
-              },
-        ),
-      );
+      // Tapping into a cell and out again isn't a change.
+      const before = blocks.flatMap((b) => b.sets).find((s) => s.id === setId);
+      const same =
+        setIds.length === 1 &&
+        before != null &&
+        Object.entries(patch).every(([k, v]) => before[k as keyof SetDraft] === v);
+      if (same) return type(null);
 
-      // A keystroke only moves local state. Persisting per character would be
-      // a round-trip per digit on a phone, which the Neon budget rules out.
-      if (local) return;
-
-      const values = {
-        weightKg: patch.weightKg,
-        reps: patch.reps,
-        seconds: patch.seconds,
-        distanceM: patch.distanceM,
-        rpe: patch.rpe,
-        restSeconds: patch.restSeconds,
-        setType: patch.setType,
-      };
-      // Fired directly, not inside startTransition: tapping the exercise name
-      // unmounts this component to navigate, and React is free to abandon an
-      // in-flight transition on unmount — which would silently drop the write.
-      // One round-trip for the whole fill either way.
-      if (ids.length > 1) void watchAction(updateSets(ids, values));
-      else void watchAction(updateSet(setId, values));
+      commit({ t: "set.patch", setIds, patch });
     },
-    [blocks],
+    [commit, current, type],
   );
 
   const toggleComplete = useCallback(
     (block: Block, set: SetDraft) => {
-      dirty.current = true;
       const next = !set.completed;
-
-      setBlocks((prev) =>
-        prev.map((b) =>
-          b.id !== block.id
-            ? b
-            : {
-                ...b,
-                sets: b.sets.map((s) =>
-                  s.id === set.id ? { ...s, completed: next } : s,
-                ),
-              },
-        ),
-      );
+      commit({ t: "set.patch", setIds: [set.id], patch: { completed: next } });
 
       // In a superset the rest comes after the last exercise in the group, not
       // between its members — going straight to the partner is the point.
@@ -494,14 +454,9 @@ export function WorkoutScreen({
         );
 
       // Where we are in a superset rotation is "who was ticked last".
-      if (next) setLastBlockId(block.id);
+      if (next) setTickedBlockId(block.id);
       // Any tick answers the previous cue, whatever it pointed at.
       clearSupersetCue();
-
-      // What this tick raised the session best from, so a refused write can
-      // put it back — or the real set that follows would no longer "beat" it.
-      let prevBest: number | undefined;
-      let raisedBest = false;
 
       // Completing a working set starts the rest clock — Strong's key behaviour.
       if (next && set.setType !== "warmup") {
@@ -522,9 +477,7 @@ export function WorkoutScreen({
 
           // In a co-op session, publish the rest so the others see you're
           // between sets rather than idle.
-          if (workout.coopSessionId) {
-            void setCoopResting(workout.coopSessionId, restSeconds);
-          }
+          publishRest(workout.coopSessionId, restSeconds);
         }
 
         // Never for an assisted machine: its weight column is help received,
@@ -538,8 +491,6 @@ export function WorkoutScreen({
             : 0;
         const best = bestByExercise.current[block.exerciseId] ?? 0;
         if (est > best + 0.01) {
-          prevBest = bestByExercise.current[block.exerciseId];
-          raisedBest = true;
           bestByExercise.current[block.exerciseId] = est;
           flashPr(set.id);
           haptic.success();
@@ -549,36 +500,12 @@ export function WorkoutScreen({
         // Only the rest this set started. Correcting a mis-tick three
         // exercises up used to stop the rest running for the set just done.
         timer.stop();
-        if (workout.coopSessionId) void setCoopResting(workout.coopSessionId, null);
+        publishRest(workout.coopSessionId, null);
       }
-
-      void watchAction(updateSet(set.id, { completed: next }), () => {
-        // The tick was optimistic and the database never took it: untick,
-        // or the header counts a set that isn't there. The rest it started and
-        // the best it raised were claims about that tick, so they go with it.
-        if (next) {
-          if (restNow.current?.setId === set.id) timer.stop();
-          if (raisedBest) {
-            if (prevBest === undefined) delete bestByExercise.current[block.exerciseId];
-            else bestByExercise.current[block.exerciseId] = prevBest;
-          }
-        }
-        setBlocks((prev) =>
-          prev.map((b) =>
-            b.id !== block.id
-              ? b
-              : {
-                  ...b,
-                  sets: b.sets.map((s) =>
-                    s.id === set.id ? { ...s, completed: !next } : s,
-                  ),
-                },
-          ),
-        );
-      });
     },
     [
       blocks,
+      commit,
       defaultRestSeconds,
       timer,
       workout.coopSessionId,
@@ -588,42 +515,28 @@ export function WorkoutScreen({
     ],
   );
 
-  const appendSet = useCallback(async (block: Block) => {
-    dirty.current = true;
-    haptic.light();
-    const res = await watchAction(addSet(block.id));
-    if (!res.ok || !res.data) return;
-    const last = block.sets[block.sets.length - 1];
-    setBlocks((prev) =>
-      prev.map((b) =>
-        b.id !== block.id
-          ? b
-          : {
-              ...b,
-              sets: [
-                ...b.sets,
-                {
-                  id: res.data!.setId,
-                  position: b.sets.length,
-                  setType: "normal",
-                  weightKg: last?.weightKg ?? null,
-                  reps: last?.reps ?? null,
-                  seconds: last?.seconds ?? null,
-                  distanceM: last?.distanceM ?? null,
-                  // Mirrors `addSet` on the server: the prescription carries
-                  // forward, the rating does not — an appended set has not been
-                  // performed, so it cannot already have felt like anything.
-                  rpe: null,
-                  targetRpe: last?.targetRpe ?? null,
-                  // Same reasoning for the previous set's rest override.
-                  restSeconds: last?.restSeconds ?? null,
-                  completed: false,
-                },
-              ],
-            },
-      ),
-    );
-  }, []);
+  const appendSet = useCallback(
+    (block: Block) => {
+      haptic.light();
+      const last = block.sets.at(-1);
+      commit({
+        t: "set.add",
+        blockId: block.id,
+        setId: newId(),
+        // The prescription carries forward and the rating doesn't: see
+        // `applyOp`.
+        values: {
+          weightKg: last?.weightKg ?? null,
+          reps: last?.reps ?? null,
+          seconds: last?.seconds ?? null,
+          distanceM: last?.distanceM ?? null,
+          targetRpe: last?.targetRpe ?? null,
+          restSeconds: last?.restSeconds ?? null,
+        },
+      });
+    },
+    [commit],
+  );
 
   /**
    * Mark the set behind an interval round as done. The runner is a full-screen
@@ -633,193 +546,102 @@ export function WorkoutScreen({
    */
   const completeIntervalRound = useCallback(
     (blockId: string, setIndex: number, seconds: number) => {
-      dirty.current = true;
-      let setId: string | undefined;
+      // From the record, not the render: the runner calls this from a timer
+      // that has outlived many of them.
+      const target = current().blocks.find((b) => b.id === blockId)?.sets[setIndex];
+      if (!target || target.completed) return;
+      commit({
+        t: "set.patch",
+        setIds: [target.id],
+        patch: { seconds, completed: true },
+      });
+    },
+    [commit, current],
+  );
 
-      setBlocks((prev) =>
-        prev.map((b) => {
-          if (b.id !== blockId) return b;
-          const target = b.sets[setIndex];
-          if (!target || target.completed) return b;
-          setId = target.id;
-          return {
-            ...b,
-            sets: b.sets.map((s, i) =>
-              i === setIndex ? { ...s, seconds, completed: true } : s,
-            ),
-          };
-        }),
-      );
+  const dropSet = useCallback(
+    (setId: string) => commit({ t: "set.remove", setId }),
+    [commit],
+  );
 
-      if (!setId) return;
-      void watchAction(updateSet(setId, { seconds, completed: true }));
+  const dropExercise = useCallback(
+    (blockId: string) => {
+      setMenuFor(null);
+      commit({ t: "block.remove", blockId });
+    },
+    [commit],
+  );
+
+  /**
+   * The rows behind a choice in the picker. It hands back all but the ones
+   * created inline a moment ago — which took a connection, so asking for them
+   * can too.
+   */
+  const resolvePicked = useCallback(
+    async (ids: string[], items: ExerciseListItem[]) => {
+      const have = new Map(items.map((e) => [e.id, e]));
+      const missing = ids.filter((id) => !have.has(id));
+      if (missing.length) {
+        try {
+          for (const e of await getExercisesByIdsAction(missing)) have.set(e.id, e);
+        } catch {
+          /* Reported below, along with any the server didn't recognise. */
+        }
+      }
+      const found = ids.flatMap((id) => have.get(id) ?? []);
+      if (found.length < ids.length) {
+        showToast("Couldn't load that exercise. Check your connection and try again.");
+      }
+      return found.map(toLiveExercise);
     },
     [],
   );
 
-  const dropSet = useCallback((blockId: string, setId: string) => {
-    dirty.current = true;
-    setBlocks((prev) =>
-      prev.map((b) =>
-        b.id !== blockId
-          ? b
-          : { ...b, sets: b.sets.filter((s) => s.id !== setId) },
-      ),
-    );
-    void watchAction(removeSet(setId));
-  }, []);
-
-  const dropExercise = useCallback((blockId: string) => {
-    dirty.current = true;
-    setBlocks((prev) => prev.filter((b) => b.id !== blockId));
-    setMenuFor(null);
-    void watchAction(removeWorkoutExercise(blockId));
-  }, []);
-
-  /**
-   * Swap the movement on one block. The sets come back from the server rather
-   * than being patched here, because only the server knows whether the logged
-   * values survived: it refuses to keep them across a change of tracking type
-   * however the sheet was answered, and a local guess would show numbers the
-   * database no longer has.
-   */
+  /** Swap the movement on one block. `applyOp` has the rule on what survives. */
   const swapExercise = useCallback(
-    async (blockId: string, exerciseId: string, keepValues: boolean) => {
-      dirty.current = true;
+    (blockId: string, exercise: LiveExercise, keepValues: boolean) => {
       setReplaceFor(null);
       setReplaceAsk(null);
-      const res = await watchAction(
-        replaceWorkoutExercise(blockId, exerciseId, keepValues),
-      );
-      if (!res.ok || !res.data) return;
-      const r = res.data;
       haptic.light();
-      setBlocks((prev) =>
-        prev.map((b) =>
-          b.id !== blockId
-            ? b
-            : {
-                ...b,
-                exerciseId: r.exerciseId,
-                name: r.name,
-                primaryMuscle: r.primaryMuscle,
-                equipment: r.equipment,
-                trackingType: r.trackingType,
-                notes: null,
-                intervalWorkSeconds: null,
-                intervalRestSeconds: null,
-                previous: r.previous,
-                sets: r.sets.map((s) => ({
-                  id: s.id,
-                  position: s.position,
-                  setType: s.setType as SetType,
-                  weightKg: s.weightKg,
-                  reps: s.reps,
-                  seconds: s.seconds,
-                  distanceM: s.distanceM,
-                  rpe: s.rpe,
-                  targetRpe: s.targetRpe,
-                  restSeconds: s.restSeconds,
-                  completed: s.completed,
-                })),
-              },
-        ),
-      );
+      commit({ t: "block.replace", blockId, exercise, keepValues });
     },
-    [],
+    [commit],
   );
 
   const addExercises = useCallback(
-    async (ids: string[]) => {
-      dirty.current = true;
+    async (ids: string[], items: ExerciseListItem[]) => {
       setPicking(false);
-      if (!ids.length) return;
-      const res = await watchAction(addExercisesToWorkout(workout.id, ids));
-      if (!res.ok || !res.data) return;
-
-      // Append from the action's return value rather than refreshing. A
-      // refresh would update the server payload while this component's local
-      // state — the set values being typed, and the running rest timer —
-      // stayed put, so the new exercises would simply never appear.
-      setBlocks((prev) => [
-        ...prev,
-        ...res.data!.added.map((a) => ({
-          id: a.id,
-          exerciseId: a.exerciseId,
-          name: a.name,
-          primaryMuscle: a.primaryMuscle,
-          equipment: a.equipment,
-          trackingType: a.trackingType,
-          notes: null,
-          restSeconds: a.restSeconds,
-          supersetGroup: null,
-          intervalWorkSeconds: null,
-          intervalRestSeconds: null,
-          previous: [],
-          sets: [
-            {
-              id: a.setId,
-              position: 0,
-              setType: "normal" as SetType,
-              weightKg: null,
-              reps: null,
-              seconds: null,
-              distanceM: null,
-              rpe: null,
-              // Added by hand mid-workout, so nothing prescribed it.
-              targetRpe: null,
-              restSeconds: null,
-              completed: false,
-            },
-          ],
+      const picked = await resolvePicked(ids, items);
+      if (!picked.length) return;
+      commit({
+        t: "block.add",
+        items: picked.map((exercise) => ({
+          blockId: newId(),
+          setId: newId(),
+          restSeconds: defaultRestSeconds,
+          exercise,
         })),
-      ]);
+      });
     },
-    [workout.id],
-  );
-
-  const saveMeta = useCallback(
-    (patch: { name?: string; note?: string | null }) => {
-      dirty.current = true;
-      void watchAction(updateWorkoutMeta(workout.id, patch));
-    },
-    [workout.id],
+    [commit, resolvePicked, defaultRestSeconds],
   );
 
   /**
-   * Rest for a whole exercise. Mirrors what the action does server-side: this
-   * is the "entire exercise" setting, so the per-set overrides underneath it go
-   * — otherwise a set previously pushed to 3m would quietly keep winning over
-   * the value just chosen.
+   * Rest for a whole exercise, which also clears the per-set overrides under it
+   * (`applyOp`) — otherwise a set previously pushed to 3m would quietly keep
+   * winning over the value just chosen.
    */
   const setRest = useCallback(
-    (blockId: string, seconds: number | null) => {
-      dirty.current = true;
-      setBlocks((prev) =>
-        prev.map((b) =>
-          b.id === blockId
-            ? {
-                ...b,
-                restSeconds: seconds,
-                sets: b.sets.map((s) =>
-                  s.restSeconds == null ? s : { ...s, restSeconds: null },
-                ),
-              }
-            : b,
-        ),
-      );
-      void watchAction(updateWorkoutExerciseSettings(blockId, { restSeconds: seconds }));
-    },
-    [],
+    (blockId: string, restSeconds: number | null) =>
+      commit({ t: "block.settings", blockId, patch: { restSeconds } }),
+    [commit],
   );
 
-  const setBlockNotes = useCallback((blockId: string, notes: string | null) => {
-    dirty.current = true;
-    setBlocks((prev) =>
-      prev.map((b) => (b.id === blockId ? { ...b, notes } : b)),
-    );
-    void watchAction(updateWorkoutExerciseSettings(blockId, { notes }));
-  }, []);
+  const setBlockNotes = useCallback(
+    (blockId: string, notes: string | null) =>
+      commit({ t: "block.settings", blockId, patch: { notes } }),
+    [commit],
+  );
 
   /**
    * Move an exercise up or down. Buttons rather than a drag handle: the set
@@ -829,38 +651,17 @@ export function WorkoutScreen({
    */
   const moveBlock = useCallback(
     (blockId: string, delta: -1 | 1) => {
-      dirty.current = true;
       const from = blocks.findIndex((b) => b.id === blockId);
       const to = from + delta;
       if (from < 0 || to < 0 || to >= blocks.length) return;
 
-      const next = [...blocks];
-      [next[from], next[to]] = [next[to], next[from]];
+      const blockIds = blocks.map((b) => b.id);
+      [blockIds[from], blockIds[to]] = [blockIds[to], blockIds[from]];
       haptic.light();
       setMenuFor(null);
-      setBlocks(next);
-      void watchAction(reorderWorkoutExercises(
-        workout.id,
-        next.map((b) => b.id),
-      ));
+      commit({ t: "block.order", blockIds });
     },
-    [blocks, workout.id],
-  );
-
-  /** Drag reordering, from the compact list. See `closeReorder`. */
-  const reorderBlocks = useCallback(
-    (ids: string[]) => {
-      dirty.current = true;
-      const byId = new Map(blocks.map((b) => [b.id, b]));
-      const next = ids
-        .map((id) => byId.get(id))
-        .filter((b): b is Block => b != null);
-      if (next.length !== blocks.length) return;
-      haptic.light();
-      setBlocks(next);
-      void watchAction(reorderWorkoutExercises(workout.id, ids));
-    },
-    [blocks, workout.id],
+    [blocks, commit],
   );
 
   /**
@@ -886,36 +687,25 @@ export function WorkoutScreen({
     // and closed without moving anything.
     const unchanged =
       ids.length === blocks.length && ids.every((id, i) => blocks[i]?.id === id);
-    if (!unchanged) reorderBlocks(ids);
-  }, [blocks, reorderBlocks]);
+    if (unchanged) return;
+    haptic.light();
+    commit({ t: "block.order", blockIds: ids });
+  }, [blocks, commit]);
 
   const setSuperset = useCallback(
-    (blockId: string, supersetGroup: string | null) => {
-      dirty.current = true;
-      setBlocks((prev) =>
-        prev.map((b) => (b.id === blockId ? { ...b, supersetGroup } : b)),
-      );
-      void watchAction(updateWorkoutExerciseSettings(blockId, { supersetGroup }));
-    },
-    [],
+    (blockId: string, supersetGroup: string | null) =>
+      commit({ t: "block.settings", blockId, patch: { supersetGroup } }),
+    [commit],
   );
 
   const setInterval = useCallback(
-    (blockId: string, work: number | null, rest: number | null) => {
-      dirty.current = true;
-      setBlocks((prev) =>
-        prev.map((b) =>
-          b.id === blockId
-            ? { ...b, intervalWorkSeconds: work, intervalRestSeconds: rest }
-            : b,
-        ),
-      );
-      void watchAction(updateWorkoutExerciseSettings(blockId, {
-        intervalWorkSeconds: work,
-        intervalRestSeconds: rest,
-      }));
-    },
-    [],
+    (blockId: string, work: number | null, rest: number | null) =>
+      commit({
+        t: "block.settings",
+        blockId,
+        patch: { intervalWorkSeconds: work, intervalRestSeconds: rest },
+      }),
+    [commit],
   );
 
   /* ---------------------------------------------------------------------- */
@@ -1083,8 +873,7 @@ export function WorkoutScreen({
     if (seconds <= 0) return;
     const endsAt = timer.start(seconds, setId);
     if (endsAt) setRestBarFor(endsAt);
-    if (workout.coopSessionId)
-      void setCoopResting(workout.coopSessionId, seconds);
+    publishRest(workout.coopSessionId, seconds);
   };
   const optionsSet =
     (typeMenuFor &&
@@ -1117,7 +906,9 @@ export function WorkoutScreen({
         <div className="flex h-12 items-center gap-1 px-2">
           <IconButton
             label="Back"
-            onClick={() => router.push("/feed")}
+            onClick={() => {
+              if (!blockedOffline()) router.push("/feed");
+            }}
             className="text-text-2"
           >
             <ChevronLeft className="size-6" strokeWidth={2.4} />
@@ -1190,12 +981,13 @@ export function WorkoutScreen({
             in a fixed-height box: a row that grows and shrinks would shift the
             table under a thumb that's aiming at a checkmark. */}
         <div className="relative h-[26px]">
+          <SyncBadge pending={live.pendingCount} />
           <motion.div
             animate={{ opacity: activeBlock ? 0 : 1 }}
             transition={{ duration: 0.15 }}
             aria-hidden={activeBlock != null}
             className={cn(
-              "text-text-3 absolute inset-0 flex items-center justify-center gap-4 px-4 text-[12px]",
+              "text-text-3 absolute inset-0 flex items-center justify-center gap-4 px-14 text-[12px]",
               activeBlock && "pointer-events-none",
             )}
           >
@@ -1225,7 +1017,7 @@ export function WorkoutScreen({
             transition={{ duration: 0.15 }}
             aria-hidden={activeBlock == null}
             className={cn(
-              "absolute inset-0 flex items-center justify-center gap-2 px-4",
+              "absolute inset-0 flex items-center justify-center gap-2 px-14",
               !activeBlock && "pointer-events-none",
             )}
           >
@@ -1306,7 +1098,7 @@ export function WorkoutScreen({
                 patchSet(block.id, setId, patch, opts)
               }
               onToggle={(set) => toggleComplete(block, set)}
-              onDeleteSet={(setId) => dropSet(block.id, setId)}
+              onDeleteSet={dropSet}
               onAddSet={() => appendSet(block)}
               onOpenTypeMenu={(setId) =>
                 setTypeMenuFor({ blockId: block.id, setId })
@@ -1448,26 +1240,24 @@ export function WorkoutScreen({
             name: replaceBlock.name,
           }
         }
-        onConfirm={(ids, items) => {
+        onConfirm={async (ids, items) => {
           if (!replaceBlock || !ids[0]) return;
+          setReplaceFor(null);
+          const [exercise] = await resolvePicked(ids.slice(0, 1), items);
+          if (!exercise) return;
           const logged = loggedSets(replaceBlock).length;
-          const picked = items.find((e) => e.id === ids[0]);
           // Ask only when there is something to lose *and* the two movements
           // are measured the same way. Anything else — an untouched block, a
-          // swap across tracking types, an exercise created inline that this
-          // sheet has no row for — clears, which is what the app has always
-          // done and what the server would enforce anyway.
-          if (logged > 0 && picked?.trackingType === replaceBlock.trackingType) {
-            setReplaceFor(null);
-            setReplaceAsk({
-              blockId: replaceBlock.id,
-              exerciseId: ids[0],
-              name: picked.name,
-              count: logged,
-            });
+          // swap across tracking types — clears, which is what the app has
+          // always done and what the server would enforce anyway.
+          if (
+            logged > 0 &&
+            canKeepValues(replaceBlock.trackingType, exercise.trackingType)
+          ) {
+            setReplaceAsk({ blockId: replaceBlock.id, exercise, count: logged });
             return;
           }
-          swapExercise(replaceBlock.id, ids[0], false);
+          swapExercise(replaceBlock.id, exercise, false);
         }}
       />
 
@@ -1551,7 +1341,7 @@ export function WorkoutScreen({
             }}
             onDelete={() => {
               if (!typeMenuFor) return;
-              dropSet(typeMenuFor.blockId, typeMenuFor.setId);
+              dropSet(typeMenuFor.setId);
               setTypeMenuFor(null);
             }}
           />
@@ -1681,7 +1471,7 @@ export function WorkoutScreen({
               {replaceAsk.count === 1
                 ? "1 set here has a weight, reps or an effort rating."
                 : `${replaceAsk.count} sets here have weights, reps or effort ratings.`}{" "}
-              <span className="text-text-1 font-medium">{replaceAsk.name}</span>{" "}
+              <span className="text-text-1 font-medium">{replaceAsk.exercise.name}</span>{" "}
               is tracked the same way, so they can carry across as they are —
               every set, including any you added yourself.
             </p>
@@ -1692,7 +1482,7 @@ export function WorkoutScreen({
                 onClick={() =>
                   swapExercise(
                     replaceAsk.blockId,
-                    replaceAsk.exerciseId,
+                    replaceAsk.exercise,
                     true,
                   )
                 }
@@ -1705,7 +1495,7 @@ export function WorkoutScreen({
                 onClick={() =>
                   swapExercise(
                     replaceAsk.blockId,
-                    replaceAsk.exerciseId,
+                    replaceAsk.exercise,
                     false,
                   )
                 }
@@ -1735,18 +1525,9 @@ export function WorkoutScreen({
               onClick={async () => {
                 if (discarding) return;
                 setDiscarding(true);
-                const res = await watchAction(discardWorkout(workout.id));
-                if (!res.ok) {
-                  // Still live, so nothing is torn down and nobody is sent
-                  // to the feed as though it had worked.
-                  setDiscarding(false);
-                  return;
-                }
-                // The notification and the badge are claims about a live
-                // session; only once the server agrees it is over do they go.
-                endWorkoutActivity();
-                markWorkoutEnded(workout.id);
-                router.replace("/feed");
+                timer.stop();
+                await onEnd("discard");
+                setDiscarding(false);
               }}
             >
               <Trash2 className="size-4" />
@@ -1762,28 +1543,26 @@ export function WorkoutScreen({
       <FinishSheet
         open={finishing}
         onClose={() => setFinishing(false)}
-        workoutId={workout.id}
         defaultName={name}
-        defaultNote={note}
-        unit={unit}
+        defaultNote={doc.note ?? ""}
         uploadsEnabled={uploadsEnabled}
         unfinishedCount={totals.unfinished}
         onNameChange={(v) => {
-          setName(v);
-          saveMeta({ name: v });
+          // Emptied on the way to a new name; a workout is never called nothing.
+          if (v.trim()) commit({ t: "meta", patch: { name: v } });
         }}
-        onNoteChange={(v) => {
-          setNote(v);
-          saveMeta({ note: v || null });
-        }}
+        onNoteChange={(v) => commit({ t: "meta", patch: { note: v || null } })}
         onDiscard={() => {
           // Hand off to the existing confirmation — discarding is never one tap.
           setFinishing(false);
           setConfirmDiscard(true);
         }}
-        // A rest still counting down when the session ended: the store is
-        // module-level and persisted, so nothing else would ever clear it.
-        onFinished={() => timer.stop()}
+        onFinish={async (options) => {
+          // A rest still counting down when the session ended: the store is
+          // module-level and persisted, so nothing else would ever clear it.
+          timer.stop();
+          await onEnd({ finish: options });
+        }}
       />
 
       <Sheet
@@ -2031,6 +1810,9 @@ function ExerciseBlock({
         )}
         <Link
           href={`/exercises/${block.exerciseId}`}
+          onClick={(e) => {
+            if (blockedOffline()) e.preventDefault();
+          }}
           className="text-volt min-w-0 flex-1 truncate text-[16px] font-semibold"
         >
           {block.name}
@@ -2715,15 +2497,14 @@ type NextTarget = {
 };
 
 /** Which exercise the most recent completed set belongs to, if any. */
-function lastWorkedBlock(workout: FullWorkout): string | null {
+function lastWorkedBlock(blocks: Block[]): string | null {
   let bestId: string | null = null;
   let bestAt = -Infinity;
-  for (const e of workout.exercises) {
-    for (const s of e.sets) {
-      const at = s.completedAt ? s.completedAt.getTime() : null;
-      if (at != null && at > bestAt) {
-        bestAt = at;
-        bestId = e.id;
+  for (const b of blocks) {
+    for (const s of b.sets) {
+      if (s.completedAt != null && s.completedAt > bestAt) {
+        bestAt = s.completedAt;
+        bestId = b.id;
       }
     }
   }
@@ -2868,36 +2649,6 @@ function fillTargets(
     ids.push(s.id);
   }
   return ids;
-}
-
-function toBlock(e: FullWorkout["exercises"][number]): Block {
-  return {
-    id: e.id,
-    exerciseId: e.exerciseId,
-    name: e.name,
-    primaryMuscle: e.primaryMuscle,
-    equipment: e.equipment,
-    trackingType: e.trackingType,
-    notes: e.notes,
-    restSeconds: e.restSeconds,
-    supersetGroup: e.supersetGroup,
-    intervalWorkSeconds: e.intervalWorkSeconds,
-    intervalRestSeconds: e.intervalRestSeconds,
-    previous: e.previous,
-    sets: e.sets.map((s) => ({
-      id: s.id,
-      position: s.position,
-      setType: s.setType,
-      weightKg: s.weightKg,
-      reps: s.reps,
-      seconds: s.seconds,
-      distanceM: s.distanceM,
-      rpe: s.rpe,
-      targetRpe: s.targetRpe,
-      restSeconds: s.restSeconds,
-      completed: s.completedAt != null,
-    })),
-  };
 }
 
 export type { Block };

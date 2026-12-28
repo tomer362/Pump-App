@@ -1,11 +1,11 @@
 "use server";
 
+import { randomUUID } from "node:crypto";
 import { revalidatePath } from "next/cache";
-import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, max, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/lib/db";
 import {
-  coopParticipant,
   exercise,
   personalRecord,
   post,
@@ -22,11 +22,32 @@ import { getCurrentUser } from "@/lib/session";
 import { isUuid } from "@/lib/uuid";
 import { getPreviousSets, type PreviousSet } from "@/lib/queries/workout";
 import { isBlobUrl } from "@/lib/blob";
+import { isUniqueViolation } from "@/lib/join-code";
 import { recalculatePersonalRecords } from "@/lib/records";
 import { recordsSomething, sumSetTotals } from "@/lib/workout-totals";
 import { estimate1RM } from "@/lib/utils";
-import { rpeValue } from "@/lib/rpe";
-import { isAssistedTracking, scoringLoadKg, scoringLoadSql } from "@/lib/tracking";
+import { isAssistedTracking, scoringLoadKg } from "@/lib/tracking";
+import {
+  bumpCoopProgress,
+  bumpRevision,
+  deleteBlock,
+  deleteSet,
+  insertBlocks,
+  insertSet,
+  lastSetValues,
+  lockWorkout,
+  orderBlocks,
+  patchBlock,
+  patchSets,
+  swapBlock,
+  type Outcome,
+  type Tx,
+} from "@/lib/workout-mutations";
+import {
+  blockSettingsSchema,
+  setPatchSchema,
+  workoutMetaSchema,
+} from "@/lib/workout-op-schema";
 import { grantAchievements } from "./achievements";
 import type { ActionResult } from "./user";
 
@@ -38,9 +59,6 @@ type Denied = { error: string };
 type WorkoutGrant = {
   me: NonNullable<Awaited<ReturnType<typeof getCurrentUser>>>;
   workout: typeof workout.$inferSelect;
-};
-type WorkoutExerciseGrant = WorkoutGrant & {
-  we: typeof workoutExercise.$inferSelect;
 };
 
 async function ownedWorkout(
@@ -56,28 +74,6 @@ async function ownedWorkout(
     .limit(1);
   if (!w) return { error: "Workout not found" };
   return { me, workout: w };
-}
-
-/** The workout-exercise must belong to a workout this user owns. */
-async function ownedWorkoutExercise(
-  workoutExerciseId: string,
-): Promise<Denied | WorkoutExerciseGrant> {
-  const me = await getCurrentUser();
-  if (!me) return { error: "Not signed in" };
-  if (!isUuid(workoutExerciseId)) return { error: "Not found" };
-  const [row] = await db
-    .select({ we: workoutExercise, w: workout })
-    .from(workoutExercise)
-    .innerJoin(workout, eq(workout.id, workoutExercise.workoutId))
-    .where(
-      and(
-        eq(workoutExercise.id, workoutExerciseId),
-        eq(workout.userId, me.id),
-      ),
-    )
-    .limit(1);
-  if (!row) return { error: "Not found" };
-  return { me, we: row.we, workout: row.w };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -105,6 +101,7 @@ export async function startEmptyWorkout(): Promise<
       .returning({ id: workout.id });
     workoutId = w.id;
   } catch (err) {
+    // `workout_one_active_idx` allows one live workout per user.
     if (!isUniqueViolation(err)) throw err;
     // Double tap: the other insert won. Hand back the workout it created
     // rather than surfacing a database error for something the user can't act on.
@@ -245,19 +242,6 @@ export async function startWorkoutFromRoutine(
   return { ok: true, data: { workoutId: res } };
 }
 
-/**
- * Postgres unique-violation. `workout_one_active_idx` is a partial unique index
- * on (user_id) WHERE ended_at IS NULL, so this is what a lost check-then-insert
- * race looks like — two taps both saw "no active workout" and both inserted.
- */
-function isUniqueViolation(err: unknown): boolean {
-  return (
-    typeof err === "object" &&
-    err !== null &&
-    (err as { code?: string }).code === "23505"
-  );
-}
-
 async function activeWorkoutId(userId: string) {
   const [row] = await db
     .select({ id: workout.id })
@@ -292,125 +276,126 @@ export type AddedExercise = {
   setId: string;
 };
 
+const FINISHED_ERROR = "That workout is already finished";
+
 /**
- * Returns the created rows rather than relying on `router.refresh()`.
+ * Run one change against a live workout.
  *
- * The workout screen keeps set values in local state so re-renders can't fight
- * the user's typing; a refresh therefore updates the server payload but leaves
- * that state untouched, and the new exercise never appears. Handing the rows
- * back lets the client append them directly — and keeps the rest timer, which
- * also lives in that component's state, alive.
+ * The screen itself no longer calls the actions below: it queues its changes
+ * and `POST /api/workout/sync` replays them through the same functions
+ * (`lib/workout-mutations.ts`), because a server action has no timeout, no
+ * retry and an id that changes with every deploy. These stay for tabs that
+ * were open across the one that changed it.
+ *
+ * Locking the row is what serialises against a finish. A finished workout's
+ * totals, records and `pr_count` were written from the rows it had then, so
+ * changing the rows afterwards would leave the counters describing sets that
+ * no longer exist. Deliberate corrections go through `history-edit.ts`, which
+ * re-derives them in the same transaction.
  */
+async function changeLive<T>(
+  find: { workoutId: string } | { blockId: string } | { setId: string },
+  missing: string,
+  run: (tx: Tx, grant: WorkoutGrant) => Promise<ActionResult<T>>,
+  { evenIfFinished = false, countsForCoop = false } = {},
+): Promise<ActionResult<T>> {
+  const me = await getCurrentUser();
+  if (!me) return { ok: false, error: "Not signed in" };
+  const id = Object.values(find)[0];
+  if (!isUuid(id)) return { ok: false, error: missing };
+
+  return db.transaction(async (tx) => {
+    let workoutId: string | undefined = id;
+    if ("blockId" in find) {
+      const [row] = await tx
+        .select({ workoutId: workoutExercise.workoutId })
+        .from(workoutExercise)
+        .where(eq(workoutExercise.id, id))
+        .limit(1);
+      workoutId = row?.workoutId;
+    } else if ("setId" in find) {
+      const [row] = await tx
+        .select({ workoutId: workoutExercise.workoutId })
+        .from(workoutSet)
+        .innerJoin(
+          workoutExercise,
+          eq(workoutExercise.id, workoutSet.workoutExerciseId),
+        )
+        .where(eq(workoutSet.id, id))
+        .limit(1);
+      workoutId = row?.workoutId;
+    }
+    // The lock carries the ownership check: somebody else's row isn't found.
+    const w = workoutId ? await lockWorkout(tx, me.id, workoutId) : null;
+    if (!w) return { ok: false as const, error: missing };
+    if (w.endedAt && !evenIfFinished) {
+      return { ok: false as const, error: FINISHED_ERROR };
+    }
+    const res = await run(tx, { me, workout: w });
+    if (res.ok) {
+      if (countsForCoop) await bumpCoopProgress(tx, w);
+      await bumpRevision(tx, w.id);
+    }
+    return res;
+  });
+}
+
+const asResult = (o: Outcome): ActionResult =>
+  o.ok ? { ok: true } : { ok: false, error: o.error };
+
 export async function addExercisesToWorkout(
   workoutId: string,
   exerciseIds: string[],
 ): Promise<ActionResult<{ added: AddedExercise[] }>> {
-  const guard = await ownedWorkout(workoutId);
-  if ("error" in guard) return { ok: false, error: guard.error };
-  // A finished workout's totals, records and `pr_count` were written at
-  // finish from the rows it had then; changing the rows afterwards leaves the
-  // counters describing sets that no longer exist. `replaceWorkoutExercise`
-  // already refuses — these are the same public endpoints and refuse too.
-  if (guard.workout.endedAt) {
-    return { ok: false, error: "That workout is already finished" };
-  }
   if (!Array.isArray(exerciseIds) || !exerciseIds.every(isUuid)) {
     return { ok: false, error: "Exercise not found" };
   }
-  if (!exerciseIds.length) return { ok: true, data: { added: [] } };
-
-  const [{ max }] = await db
-    .select({ max: sql<number>`COALESCE(MAX(${workoutExercise.position}), -1)::int` })
-    .from(workoutExercise)
-    .where(eq(workoutExercise.workoutId, workoutId));
-
-  const exs = await db
-    .select()
-    .from(exercise)
-    .where(inArray(exercise.id, exerciseIds));
-  const byId = new Map(exs.map((e) => [e.id, e]));
-
-  // Keep the caller's ordering, skipping ids that don't resolve.
-  const wanted = exerciseIds
-    .map((id) => byId.get(id))
-    .filter((e): e is NonNullable<typeof e> => e != null);
-  if (!wanted.length) return { ok: true, data: { added: [] } };
-
-  const added = await db.transaction(async (tx) => {
-    const inserted = await tx
-      .insert(workoutExercise)
-      .values(
-        wanted.map((ex, i) => ({
-          workoutId,
-          exerciseId: ex.id,
-          position: max + 1 + i,
-          restSeconds: guard.me.defaultRestSeconds,
+  return changeLive<{ added: AddedExercise[] }>(
+    { workoutId },
+    "Workout not found",
+    async (tx, { me }) => {
+      if (!exerciseIds.length) return { ok: true, data: { added: [] } };
+      const added = await insertBlocks(
+        tx,
+        me.id,
+        workoutId,
+        exerciseIds.map((exerciseId) => ({
+          blockId: randomUUID(),
+          setId: randomUUID(),
+          exerciseId,
+          restSeconds: me.defaultRestSeconds,
         })),
-      )
-      .returning({
-        id: workoutExercise.id,
-        exerciseId: workoutExercise.exerciseId,
-        position: workoutExercise.position,
-        restSeconds: workoutExercise.restSeconds,
-      });
-
-    // Start each with one empty set so the row is immediately usable.
-    const sets = await tx
-      .insert(workoutSet)
-      .values(
-        inserted.map((we) => ({
-          workoutExerciseId: we.id,
-          position: 0,
-          setType: "normal" as const,
-        })),
-      )
-      .returning({
-        id: workoutSet.id,
-        workoutExerciseId: workoutSet.workoutExerciseId,
-      });
-
-    const setByWe = new Map(sets.map((s) => [s.workoutExerciseId, s.id]));
-
-    return inserted.map((we) => {
-      const ex = byId.get(we.exerciseId)!;
+      );
       return {
-        id: we.id,
-        exerciseId: we.exerciseId,
-        position: we.position,
-        name: ex.name,
-        primaryMuscle: ex.primaryMuscle as string,
-        equipment: ex.equipment as string,
-        trackingType: ex.trackingType as string,
-        restSeconds: we.restSeconds,
-        setId: setByWe.get(we.id)!,
+        ok: true,
+        data: {
+          added: added.map((a) => ({
+            id: a.blockId,
+            exerciseId: a.exerciseId,
+            position: a.position,
+            name: a.exercise.name,
+            primaryMuscle: a.exercise.primaryMuscle as string,
+            equipment: a.exercise.equipment as string,
+            trackingType: a.exercise.trackingType as string,
+            restSeconds: a.restSeconds,
+            setId: a.setId,
+          })),
+        },
       };
-    });
-  });
-
-  // Deliberately no revalidatePath: the client appends these directly, and a
-  // refresh here would only risk clobbering in-progress local state.
-  return { ok: true, data: { added } };
+    },
+  );
 }
 
 export async function removeWorkoutExercise(
   workoutExerciseId: string,
 ): Promise<ActionResult> {
-  const guard = await ownedWorkoutExercise(workoutExerciseId);
-  if ("error" in guard) return { ok: false, error: guard.error };
-  // A finished workout's totals, records and `pr_count` were written at
-  // finish from the rows it had then; changing the rows afterwards leaves the
-  // counters describing sets that no longer exist. `replaceWorkoutExercise`
-  // already refuses — these are the same public endpoints and refuse too.
-  if (guard.workout.endedAt) {
-    return { ok: false, error: "That workout is already finished" };
-  }
-
-  await db
-    .delete(workoutExercise)
-    .where(eq(workoutExercise.id, workoutExerciseId));
-
-  // No revalidate: the screen already dropped it from local state.
-  return { ok: true };
+  return changeLive(
+    { blockId: workoutExerciseId },
+    "Not found",
+    async (tx, { workout: w }) =>
+      asResult(await deleteBlock(tx, w.id, workoutExerciseId)),
+    { countsForCoop: true },
+  );
 }
 
 /** What the workout screen needs to re-render a block after a swap. */
@@ -482,315 +467,108 @@ export async function replaceWorkoutExercise(
   exerciseId: string,
   keepValues = false,
 ): Promise<ActionResult<ReplacedExercise>> {
-  const guard = await ownedWorkoutExercise(workoutExerciseId);
-  if ("error" in guard) return { ok: false, error: guard.error };
-  if (guard.workout.endedAt)
-    return { ok: false, error: "This workout is already finished" };
-
-  // Scoped exactly like every picker read: built-ins plus this user's own live
-  // custom entries. An archived or someone else's id resolves to nothing.
-  const [target] = await db
-    .select()
-    .from(exercise)
-    .where(
-      and(
-        eq(exercise.id, exerciseId),
-        isNull(exercise.archivedAt),
-        or(isNull(exercise.ownerId), eq(exercise.ownerId, guard.me.id)),
-      ),
-    )
-    .limit(1);
-  if (!target) return { ok: false, error: "Exercise not found" };
-
-  // What is being swapped *out*, for the tracking-type comparison below. The
-  // block's own row is the only place that records it.
-  const [outgoing] = await db
-    .select({ trackingType: exercise.trackingType })
-    .from(exercise)
-    .where(eq(exercise.id, guard.we.exerciseId))
-    .limit(1);
-
-  // The server decides, never the client: `keepValues` is a request.
-  const keptValues =
-    keepValues && outgoing?.trackingType === target.trackingType;
-
-  const rows = await db.transaction(async (tx) => {
-    await tx
-      .update(workoutExercise)
-      .set({
-        exerciseId: target.id,
-        // Cues, seat heights and machine numbers belong to the old movement.
-        notes: null,
-        // Interval prescriptions are per-movement too, and a work/rest
-        // countdown left running on a barbell lift is worse than no setting.
-        intervalWorkSeconds: null,
-        intervalRestSeconds: null,
-      })
-      .where(eq(workoutExercise.id, workoutExerciseId));
-
-    // Untouched when the values are being kept — including `estimated1rm`,
-    // which stays correct precisely because weight, reps and the tracking type
-    // are all unchanged. Recomputing it would arrive at the same number.
-    if (!keptValues) {
-      await tx
-        .update(workoutSet)
-        .set({
-          weightKg: null,
-          reps: null,
-          seconds: null,
-          distanceM: null,
-          rpe: null,
-          // The prescription belonged to the movement being swapped out — an
-          // effort written for a barbell squat says nothing about the machine
-          // that replaced it. Kept alongside the ratings when the two movements
-          // are alike enough for the lifter to have said so.
-          targetRpe: null,
-          estimated1rm: null,
-          completedAt: null,
-        })
-        .where(eq(workoutSet.workoutExerciseId, workoutExerciseId));
-    }
-
-    return tx
-      .select({
-        id: workoutSet.id,
-        position: workoutSet.position,
-        setType: workoutSet.setType,
-        weightKg: workoutSet.weightKg,
-        reps: workoutSet.reps,
-        seconds: workoutSet.seconds,
-        distanceM: workoutSet.distanceM,
-        rpe: workoutSet.rpe,
-        targetRpe: workoutSet.targetRpe,
-        restSeconds: workoutSet.restSeconds,
-        completedAt: workoutSet.completedAt,
-      })
-      .from(workoutSet)
-      .where(eq(workoutSet.workoutExerciseId, workoutExerciseId))
-      .orderBy(asc(workoutSet.position));
-  });
-
-  // Clearing completions changes this participant's live co-op numbers. Keeping
-  // them doesn't, but the call is one cheap statement and a branch here would
-  // be one more thing that can be wrong.
-  await bumpCoopProgress(guard.workout.id);
-
-  const previous = await getPreviousSets(guard.me.id, guard.workout.id, [
-    target.id,
-  ]);
-
-  // No revalidate, same as the rest of this section: the screen applies the
-  // returned block to its own state, and a refresh would fight it.
-  return {
-    ok: true,
-    data: {
-      exerciseId: target.id,
-      name: target.name,
-      primaryMuscle: target.primaryMuscle,
-      equipment: target.equipment,
-      trackingType: target.trackingType,
-      sets: rows.map((r) => ({
-        id: r.id,
-        position: r.position,
-        setType: r.setType,
-        weightKg: r.weightKg,
-        reps: r.reps,
-        seconds: r.seconds,
-        distanceM: r.distanceM,
-        rpe: r.rpe,
-        targetRpe: r.targetRpe,
-        restSeconds: r.restSeconds,
-        completed: r.completedAt != null,
-      })),
-      keptValues,
-      previous: previous.get(target.id) ?? [],
+  if (!isUuid(exerciseId)) return { ok: false, error: "Exercise not found" };
+  return changeLive<ReplacedExercise>(
+    { blockId: workoutExerciseId },
+    "Not found",
+    async (tx, { me, workout: w }) => {
+      const { outcome, swapped } = await swapBlock(
+        tx,
+        me.id,
+        w.id,
+        workoutExerciseId,
+        exerciseId,
+        keepValues === true,
+      );
+      if (!outcome.ok || !swapped) {
+        return { ok: false, error: outcome.ok ? "Not found" : outcome.error };
+      }
+      const { target, keptValues, sets } = swapped;
+      const previous = await getPreviousSets(me.id, w.id, [target.id]);
+      return {
+        ok: true,
+        data: {
+          exerciseId: target.id,
+          name: target.name,
+          primaryMuscle: target.primaryMuscle,
+          equipment: target.equipment,
+          trackingType: target.trackingType,
+          sets: sets.map((r) => ({
+            id: r.id,
+            position: r.position,
+            setType: r.setType,
+            weightKg: r.weightKg,
+            reps: r.reps,
+            seconds: r.seconds,
+            distanceM: r.distanceM,
+            rpe: r.rpe,
+            targetRpe: r.targetRpe,
+            restSeconds: r.restSeconds,
+            completed: r.completedAt != null,
+          })),
+          keptValues,
+          previous: previous.get(target.id) ?? [],
+        },
+      };
     },
-  };
+    { countsForCoop: true },
+  );
 }
 
 export async function reorderWorkoutExercises(
   workoutId: string,
   orderedIds: string[],
 ): Promise<ActionResult> {
-  const guard = await ownedWorkout(workoutId);
-  if ("error" in guard) return { ok: false, error: guard.error };
-  if (!orderedIds.length) return { ok: true };
-
-  // One CASE update rather than a round trip per exercise: this runs on the
-  // mid-workout hot path, where a 12-exercise session was 12 sequential
-  // statements inside a transaction.
-  await db.execute(sql`
-    UPDATE ${workoutExercise}
-    SET position = v.position
-    FROM (VALUES ${sql.join(
-      orderedIds.map((id, i) => sql`(${id}::uuid, ${i}::int)`),
-      sql`, `,
-    )}) AS v(id, position)
-    WHERE ${workoutExercise.id} = v.id
-      AND ${workoutExercise.workoutId} = ${workoutId}::uuid
-  `);
-
-  // No revalidate: the screen reorders locally, and refreshing this route
-  // would re-render the workout page around client state it can't see.
-  return { ok: true };
+  if (!Array.isArray(orderedIds) || !orderedIds.every(isUuid)) {
+    return { ok: false, error: "Not found" };
+  }
+  return changeLive({ workoutId }, "Workout not found", async (tx) => {
+    if (orderedIds.length) await orderBlocks(tx, workoutId, orderedIds);
+    return { ok: true };
+  });
 }
 
 export async function addSet(
   workoutExerciseId: string,
 ): Promise<ActionResult<{ setId: string }>> {
-  const guard = await ownedWorkoutExercise(workoutExerciseId);
-  if ("error" in guard) return { ok: false, error: guard.error };
-  // A finished workout's totals, records and `pr_count` were written at
-  // finish from the rows it had then; changing the rows afterwards leaves the
-  // counters describing sets that no longer exist. `replaceWorkoutExercise`
-  // already refuses — these are the same public endpoints and refuse too.
-  if (guard.workout.endedAt) {
-    return { ok: false, error: "That workout is already finished" };
-  }
-
-  // Carry the previous set's load forward — that's what people actually do.
-  const [last] = await db
-    .select()
-    .from(workoutSet)
-    .where(eq(workoutSet.workoutExerciseId, workoutExerciseId))
-    .orderBy(sql`${workoutSet.position} DESC`)
-    .limit(1);
-
-  const [s] = await db
-    .insert(workoutSet)
-    .values({
-      workoutExerciseId,
-      position: (last?.position ?? -1) + 1,
-      setType: "normal",
-      weightKg: last?.weightKg ?? null,
-      reps: last?.reps ?? null,
-      seconds: last?.seconds ?? null,
-      distanceM: last?.distanceM ?? null,
-      // Not the rating: the previous set's effort is a fact about that set, and
-      // copying it here would manufacture a rating for a set nobody has done.
-      rpe: null,
-      // The prescription does carry forward, same argument as the rest override
-      // below — an appended set continues the pattern being prescribed.
-      targetRpe: last?.targetRpe ?? null,
-      // Including the rest override, if the previous set carried one. A set
-      // appended after one pushed to 3m is the next set of that same heavy
-      // pattern, not a return to the exercise's default.
-      restSeconds: last?.restSeconds ?? null,
-    })
-    .returning({ id: workoutSet.id });
-
-  // No revalidate: the screen appends the set from this return value.
-  return { ok: true, data: { setId: s.id } };
+  return changeLive<{ setId: string }>(
+    { blockId: workoutExerciseId },
+    "Not found",
+    async (tx, { workout: w }) => {
+      const setId = randomUUID();
+      const res = await insertSet(
+        tx,
+        w.id,
+        workoutExerciseId,
+        setId,
+        // Carry the previous set's load forward — that's what people do.
+        await lastSetValues(tx, workoutExerciseId),
+      );
+      return res.ok
+        ? { ok: true, data: { setId } }
+        : { ok: false, error: res.error };
+    },
+  );
 }
 
 export async function removeSet(setId: string): Promise<ActionResult> {
-  const me = await getCurrentUser();
-  if (!me) return { ok: false, error: "Not signed in" };
-  if (!isUuid(setId)) return { ok: false, error: "Set not found" };
-
-  const [row] = await db
-    .select({
-      workoutId: workout.id,
-      weId: workoutExercise.id,
-      endedAt: workout.endedAt,
-    })
-    .from(workoutSet)
-    .innerJoin(
-      workoutExercise,
-      eq(workoutExercise.id, workoutSet.workoutExerciseId),
-    )
-    .innerJoin(workout, eq(workout.id, workoutExercise.workoutId))
-    .where(and(eq(workoutSet.id, setId), eq(workout.userId, me.id)))
-    .limit(1);
-  if (!row) return { ok: false, error: "Set not found" };
-  // Same rule as the exercise-level mutations above: a finished workout's
-  // counters describe its rows, so its rows stay.
-  if (row.endedAt) {
-    return { ok: false, error: "That workout is already finished" };
-  }
-
-  await db.transaction(async (tx) => {
-    await tx.delete(workoutSet).where(eq(workoutSet.id, setId));
-    // Renumber so set indices stay 1..n with no gaps. One windowed UPDATE
-    // rather than one per surviving set — this runs on the mid-workout hot
-    // path, on a single tap.
-    await tx.execute(sql`
-      UPDATE workout_set ws
-      SET position = ranked.rn
-      FROM (
-        SELECT id, (ROW_NUMBER() OVER (ORDER BY position) - 1) AS rn
-        FROM workout_set
-        WHERE workout_exercise_id = ${row.weId}::uuid
-      ) ranked
-      WHERE ws.id = ranked.id AND ws.position <> ranked.rn
-    `);
-  });
-
-  return { ok: true };
+  return changeLive(
+    { setId },
+    "Set not found",
+    async (tx, { workout: w }) => asResult(await deleteSet(tx, w.id, setId)),
+    { countsForCoop: true },
+  );
 }
-
-/** Patch key → column name, for the one raw UPDATE in `updateSets`. */
-const SET_COLUMN = {
-  weightKg: "weight_kg",
-  reps: "reps",
-  seconds: "seconds",
-  distanceM: "distance_m",
-  rpe: "rpe",
-  restSeconds: "rest_seconds",
-  setType: "set_type",
-} as const;
-
-const setPatchSchema = z.object({
-  weightKg: z.number().min(0).max(1000).nullable().optional(),
-  reps: z.number().int().min(0).max(1000).nullable().optional(),
-  seconds: z.number().int().min(0).max(86_400).nullable().optional(),
-  distanceM: z.number().min(0).max(1_000_000).nullable().optional(),
-  // The scale itself, not a range around it: every caller is a chip in
-  // `RpePicker`, so anything off the half-point grid is a bug rather than an
-  // intent worth honouring. `targetRpe` is deliberately absent — a prescription
-  // is what the routine said, and nothing mid-workout gets to rewrite it.
-  rpe: rpeValue.nullable().optional(),
-  // Per-set rest override. Same bound as the exercise-level column; `null`
-  // inherits the exercise, `0` means no rest at all.
-  restSeconds: z.number().int().min(0).max(1800).nullable().optional(),
-  setType: z.enum(["normal", "warmup", "drop", "failure"]).optional(),
-  completed: z.boolean().optional(),
-});
 
 /**
  * Whether a set patch changes anything a finished workout's counters were
- * computed from. `finishWorkout` writes `total_volume_kg`, `total_sets`,
- * `total_reps`, `pr_count` and the personal records from the rows it has at
- * that moment, so through this path only the effort rating may move after it —
- * RPE feeds none of those figures. A weight, a rep count or a tick landing
- * later (a fire-and-forget write still in flight when Finish was tapped, a
- * second tab) would leave every one of them describing rows that no longer
- * exist. Deliberate corrections from `/history/[id]` go through
- * `lib/actions/history-edit.ts`, which re-derives them in the same transaction.
+ * computed from. Only the effort rating may move after a finish through this
+ * path — RPE feeds none of those figures.
  */
 function changesScoredValues(p: Record<string, unknown>): boolean {
   return Object.entries(p).some(([k, v]) => k !== "rpe" && v !== undefined);
 }
 
-/**
- * The same rule as a predicate on the write itself, so a finish that commits
- * between the guard's read and the UPDATE still wins. Qualified by hand: a
- * drizzle column inside a correlated subquery renders unqualified.
- */
-const setStillLive = sql`EXISTS (
-  SELECT 1 FROM workout_exercise we
-  JOIN workout w ON w.id = we.workout_id
-  WHERE we.id = ${sql.raw('"workout_set"."workout_exercise_id"')}
-    AND w.ended_at IS NULL
-)`;
-
-const FINISHED_ERROR = "That workout is already finished";
-
-/**
- * Single entry point for every set mutation. Returns the fresh row so the
- * client can reconcile without a refetch — important because this fires on
- * every checkmark tap mid-workout.
- */
 export async function updateSet(
   setId: string,
   patch: z.input<typeof setPatchSchema>,
@@ -799,317 +577,100 @@ export async function updateSet(
     setId: string;
     completedAt: string | null;
     estimated1rm: number | null;
-    isPr: boolean;
   }>
 > {
-  const me = await getCurrentUser();
-  if (!me) return { ok: false, error: "Not signed in" };
-  if (!isUuid(setId)) return { ok: false, error: "Set not found" };
-
   const parsed = setPatchSchema.safeParse(patch);
   if (!parsed.success) return { ok: false, error: "Invalid set values" };
 
-  const [row] = await db
-    .select({
-      set: workoutSet,
-      workoutId: workout.id,
-      endedAt: workout.endedAt,
-      exerciseId: workoutExercise.exerciseId,
-      trackingType: exercise.trackingType,
-    })
-    .from(workoutSet)
-    .innerJoin(
-      workoutExercise,
-      eq(workoutExercise.id, workoutSet.workoutExerciseId),
-    )
-    .innerJoin(workout, eq(workout.id, workoutExercise.workoutId))
-    .innerJoin(exercise, eq(exercise.id, workoutExercise.exerciseId))
-    .where(and(eq(workoutSet.id, setId), eq(workout.userId, me.id)))
-    .limit(1);
-  if (!row) return { ok: false, error: "Set not found" };
-
-  const p = parsed.data;
-  const scored = changesScoredValues(p);
-  if (scored && row.endedAt) return { ok: false, error: FINISHED_ERROR };
-  const weightKg = p.weightKg !== undefined ? p.weightKg : row.set.weightKg;
-  const reps = p.reps !== undefined ? p.reps : row.set.reps;
-
-  const completedAt =
-    p.completed === undefined
-      ? row.set.completedAt
-      : p.completed
-        ? (row.set.completedAt ?? new Date())
-        : null;
-
-  // An assisted machine's weight column is the counterweight, so there is no
-  // 1RM to estimate from it — and a stored estimate would be a maximum over
-  // "how much help did you need". Null keeps it out of the record rebuild too,
-  // which reads this column.
-  //
-  // `> 0` on both, matching `quickLogSet`: `estimate1RM` returns 0 rather than
-  // null for a non-positive input, and a stored 0 is indistinguishable from a
-  // real estimate downstream — it printed "0 kg" on the exercise chart and
-  // pinned the trend line to the floor. A set with no load has no estimate.
-  const est =
-    weightKg != null &&
-    reps != null &&
-    weightKg > 0 &&
-    reps > 0 &&
-    !isAssistedTracking(row.trackingType)
-      ? estimate1RM(weightKg, reps)
-      : null;
-
-  const written = await db
-    .update(workoutSet)
-    .set({
-      ...(p.weightKg !== undefined ? { weightKg: p.weightKg } : {}),
-      ...(p.reps !== undefined ? { reps: p.reps } : {}),
-      ...(p.seconds !== undefined ? { seconds: p.seconds } : {}),
-      ...(p.distanceM !== undefined ? { distanceM: p.distanceM } : {}),
-      ...(p.rpe !== undefined ? { rpe: p.rpe } : {}),
-      ...(p.restSeconds !== undefined ? { restSeconds: p.restSeconds } : {}),
-      ...(p.setType !== undefined ? { setType: p.setType } : {}),
-      completedAt,
-      estimated1rm: est,
-    })
-    .where(
-      scored
-        ? and(eq(workoutSet.id, setId), setStillLive)
-        : eq(workoutSet.id, setId),
-    )
-    .returning({ id: workoutSet.id });
-  // The workout was finished between the guard and the write.
-  if (!written.length) return { ok: false, error: FINISHED_ERROR };
-
-  // Live PR check so the badge can fire the moment the set is ticked. Warmups
-  // never count. The authoritative record write still happens at finish.
-  let isPr = false;
-  const setType = p.setType ?? row.set.setType;
-  if (completedAt && setType !== "warmup" && est) {
-    const [best] = await db
-      .select({ value: personalRecord.value })
-      .from(personalRecord)
-      .where(
-        and(
-          eq(personalRecord.userId, me.id),
-          eq(personalRecord.exerciseId, row.exerciseId),
-          eq(personalRecord.kind, "1rm"),
-        ),
-      )
-      .limit(1);
-    isPr = !best || est > best.value + 0.01;
-  }
-
-  // Anything that changes what the room's counters say — a tick, a corrected
-  // weight or rep count, or a set retyped as a warm-up — re-derives them.
-  // Only `completed` used to, so a fixed weight never reached the room.
-  if (
-    p.completed !== undefined ||
-    p.weightKg !== undefined ||
-    p.reps !== undefined ||
-    p.setType !== undefined
-  ) {
-    await bumpCoopProgress(row.workoutId);
-  }
-
-  return {
-    ok: true,
-    data: {
-      setId,
-      completedAt: completedAt ? completedAt.toISOString() : null,
-      estimated1rm: est,
-      isPr,
+  return changeLive(
+    { setId },
+    "Set not found",
+    async (tx, { workout: w }) => {
+      const { outcome, rows } = await patchSets(
+        tx,
+        w.id,
+        [setId],
+        parsed.data,
+        new Date(),
+      );
+      if (!outcome.ok) return { ok: false, error: outcome.error };
+      return {
+        ok: true,
+        data: {
+          setId,
+          completedAt: rows[0].completedAt?.toISOString() ?? null,
+          estimated1rm: rows[0].estimated1rm,
+        },
+      };
     },
-  };
+    {
+      evenIfFinished: !changesScoredValues(parsed.data),
+      countsForCoop: true,
+    },
+  );
 }
 
 /**
  * Write the same values to several sets at once — the fill that carries a
- * typed weight or rep count down the empty sets below it.
- *
- * One call rather than one `updateSet` per row: this fires when a numeric cell
- * loses focus mid-workout, and four sequential round-trips from a phone on gym
- * wifi is the difference between instant and noticeably late.
- *
- * Deliberately narrower than `updateSet`: it never touches `completedAt` and
- * runs no PR check. A fill only ever targets sets that are empty and not
- * completed, so there is no completion to record and nothing that could set a
- * record — that stays the single-set path, which the checkmark uses.
+ * typed weight or rep count down the empty sets below it. All of one workout's:
+ * ids from anywhere else are ignored.
  */
 export async function updateSets(
   setIds: string[],
   patch: z.input<typeof setPatchSchema>,
 ): Promise<ActionResult<{ updated: number }>> {
-  const me = await getCurrentUser();
-  if (!me) return { ok: false, error: "Not signed in" };
-
   // Bounded: this is a public POST endpoint like every other export here, and
   // a fill is at most a handful of sets in one exercise.
   const ids = z.array(z.string().uuid()).min(1).max(20).safeParse(setIds);
   if (!ids.success) return { ok: false, error: "Invalid set ids" };
-
   const parsed = setPatchSchema.omit({ completed: true }).safeParse(patch);
   if (!parsed.success) return { ok: false, error: "Invalid set values" };
-  const p = parsed.data;
 
-  // Same ownership join as `updateSet`. Ids belonging to anyone else simply
-  // don't come back, so they're never written.
-  const rows = await db
-    .select({
-      id: workoutSet.id,
-      weightKg: workoutSet.weightKg,
-      reps: workoutSet.reps,
-      trackingType: exercise.trackingType,
-      workoutId: workout.id,
-      endedAt: workout.endedAt,
-    })
-    .from(workoutSet)
-    .innerJoin(
-      workoutExercise,
-      eq(workoutExercise.id, workoutSet.workoutExerciseId),
-    )
-    .innerJoin(workout, eq(workout.id, workoutExercise.workoutId))
-    .innerJoin(exercise, eq(exercise.id, workoutExercise.exerciseId))
-    .where(and(inArray(workoutSet.id, ids.data), eq(workout.userId, me.id)));
-  if (!rows.length) return { ok: true, data: { updated: 0 } };
-  const scored = changesScoredValues(p);
-  if (scored && rows.some((r) => r.endedAt)) {
-    return { ok: false, error: FINISHED_ERROR };
-  }
-
-  const columns = {
-    ...(p.weightKg !== undefined ? { weightKg: p.weightKg } : {}),
-    ...(p.reps !== undefined ? { reps: p.reps } : {}),
-    ...(p.seconds !== undefined ? { seconds: p.seconds } : {}),
-    ...(p.distanceM !== undefined ? { distanceM: p.distanceM } : {}),
-    ...(p.rpe !== undefined ? { rpe: p.rpe } : {}),
-    ...(p.restSeconds !== undefined ? { restSeconds: p.restSeconds } : {}),
-    ...(p.setType !== undefined ? { setType: p.setType } : {}),
-  };
-
-  // `estimated_1rm` is per row — it depends on the values the row already had
-  // — but the rows being filled are near-identical, so grouping by the
-  // resulting estimate collapses this to one UPDATE in the normal case.
-  const byEstimate = new Map<number | null, string[]>();
-  for (const r of rows) {
-    const weightKg = p.weightKg !== undefined ? p.weightKg : r.weightKg;
-    const reps = p.reps !== undefined ? p.reps : r.reps;
-    // Same rule as `updateSet`: assistance is not a load, so it has no 1RM.
-    const est =
-      weightKg != null &&
-      reps != null &&
-      weightKg > 0 &&
-      reps > 0 &&
-      !isAssistedTracking(r.trackingType)
-        ? estimate1RM(weightKg, reps)
-        : null;
-    byEstimate.set(est, [...(byEstimate.get(est) ?? []), r.id]);
-  }
-
-  // One statement whatever the spread of estimates: this is the mid-workout
-  // hot path, and a fill down sets with differing existing reps used to be
-  // one sequential UPDATE per distinct estimate.
-  const setClause = Object.keys(columns).length
-    ? sql.join(
-        Object.entries(columns).map(
-          ([key, value]) => sql`${sql.identifier(SET_COLUMN[key as keyof typeof SET_COLUMN])} = ${value}`,
-        ),
-        sql`, `,
-      )
-    : null;
-  const written = await db.execute<{ id: string }>(sql`
-    UPDATE ${workoutSet}
-    SET ${setClause ? sql`${setClause}, ` : sql``}estimated_1rm = v.est
-    FROM (VALUES ${sql.join(
-      [...byEstimate].flatMap(([est, group]) =>
-        group.map((id) => sql`(${id}::uuid, ${est}::real)`),
-      ),
-      sql`, `,
-    )}) AS v(id, est)
-    WHERE ${workoutSet.id} = v.id
-    ${scored ? sql`AND ${setStillLive}` : sql``}
-    RETURNING ${workoutSet.id}
-  `);
-  if (scored && written.rows.length < rows.length) {
-    return { ok: false, error: FINISHED_ERROR };
-  }
-
-  // A fill only ever targets untick sets, but a retyped set type or a corrected
-  // load still changes what a co-op room shows for this lifter.
-  if (p.weightKg !== undefined || p.reps !== undefined || p.setType !== undefined) {
-    for (const workoutId of new Set(rows.map((r) => r.workoutId))) {
-      await bumpCoopProgress(workoutId);
-    }
-  }
-
-  return { ok: true, data: { updated: rows.length } };
+  return changeLive(
+    { setId: ids.data[0] },
+    "Set not found",
+    async (tx, { workout: w }) => {
+      const { rows } = await patchSets(tx, w.id, ids.data, parsed.data, new Date());
+      return { ok: true, data: { updated: rows.length } };
+    },
+    {
+      evenIfFinished: !changesScoredValues(parsed.data),
+      countsForCoop: true,
+    },
+  );
 }
 
 export async function updateWorkoutMeta(
   workoutId: string,
   patch: { name?: string; note?: string | null; gymId?: string | null },
 ): Promise<ActionResult> {
-  const guard = await ownedWorkout(workoutId);
-  if ("error" in guard) return { ok: false, error: guard.error };
-
-  const schema = z.object({
-    name: z.string().trim().min(1).max(80).optional(),
-    note: z.string().trim().max(1000).nullable().optional(),
-    gymId: z.string().uuid().nullable().optional(),
-  });
-  const parsed = schema.safeParse(patch);
+  const parsed = workoutMetaSchema.safeParse(patch);
   if (!parsed.success) return { ok: false, error: "Invalid values" };
-
-  await db.update(workout).set(parsed.data).where(eq(workout.id, workoutId));
-  return { ok: true };
+  return changeLive(
+    { workoutId },
+    "Workout not found",
+    async (tx) => {
+      if (Object.values(parsed.data).some((v) => v !== undefined)) {
+        await tx.update(workout).set(parsed.data).where(eq(workout.id, workoutId));
+      }
+      return { ok: true };
+    },
+    { evenIfFinished: true },
+  );
 }
 
 export async function updateWorkoutExerciseSettings(
   workoutExerciseId: string,
-  patch: {
-    restSeconds?: number | null;
-    notes?: string | null;
-    supersetGroup?: string | null;
-    intervalWorkSeconds?: number | null;
-    intervalRestSeconds?: number | null;
-  },
+  patch: z.input<typeof blockSettingsSchema>,
 ): Promise<ActionResult> {
-  const guard = await ownedWorkoutExercise(workoutExerciseId);
-  if ("error" in guard) return { ok: false, error: guard.error };
-
-  const schema = z.object({
-    restSeconds: z.number().int().min(0).max(1800).nullable().optional(),
-    notes: z.string().trim().max(500).nullable().optional(),
-    supersetGroup: z.string().trim().max(2).nullable().optional(),
-    intervalWorkSeconds: z.number().int().min(0).max(3600).nullable().optional(),
-    intervalRestSeconds: z.number().int().min(0).max(3600).nullable().optional(),
-  });
-  const parsed = schema.safeParse(patch);
+  const parsed = blockSettingsSchema.safeParse(patch);
   if (!parsed.success) return { ok: false, error: "Invalid values" };
-
-  // Rest set here means the *whole* exercise, so it clears the per-set
-  // overrides underneath it. Without that, choosing 90s for an exercise where
-  // set 2 had been pushed to 3m leaves that set at 3m and the setting looks
-  // like it silently failed — and the two levels are indistinguishable in the
-  // UI once the sheet is closed. One transaction, because a cleared override
-  // with the old exercise value still in place is the wrong rest either way.
-  const cascade = parsed.data.restSeconds !== undefined;
-
-  await db.transaction(async (tx) => {
-    await tx
-      .update(workoutExercise)
-      .set(parsed.data)
-      .where(eq(workoutExercise.id, workoutExerciseId));
-
-    if (cascade) {
-      await tx
-        .update(workoutSet)
-        .set({ restSeconds: null })
-        .where(eq(workoutSet.workoutExerciseId, workoutExerciseId));
-    }
-  });
-
-  return { ok: true };
+  return changeLive(
+    { blockId: workoutExerciseId },
+    "Not found",
+    async (tx, { workout: w }) =>
+      asResult(await patchBlock(tx, w.id, workoutExerciseId, parsed.data)),
+  );
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1155,6 +716,11 @@ export async function finishWorkout(
      * stored — same posture as quick-log's.
      */
     tzOffsetMinutes?: number | null;
+    /**
+     * When Finish was tapped, for one that waited on the phone for signal.
+     * Never later than now, and never before the last set it contains.
+     */
+    endedAt?: Date;
   } = {},
 ): Promise<ActionResult<FinishSummary>> {
   const guard = await ownedWorkout(workoutId);
@@ -1165,7 +731,7 @@ export async function finishWorkout(
   // page — not on an error with no way forward but a reload.
   if (w.endedAt) return { ok: true, data: storedSummary(w) };
 
-  const endedAt = new Date();
+  const endedAt = await settledEnd(workoutId, w.startedAt, opts.endedAt);
   const durationSeconds = Math.max(
     1,
     Math.round((endedAt.getTime() - w.startedAt.getTime()) / 1000),
@@ -1478,6 +1044,22 @@ export async function finishWorkout(
   };
 }
 
+async function settledEnd(workoutId: string, startedAt: Date, asked?: Date) {
+  const now = Date.now();
+  // This is a public endpoint: anything that isn't a date is simply "now".
+  if (!(asked instanceof Date) || Number.isNaN(asked.getTime())) return new Date(now);
+  const [{ last }] = await db
+    .select({ last: max(workoutSet.completedAt) })
+    .from(workoutSet)
+    .innerJoin(
+      workoutExercise,
+      eq(workoutExercise.id, workoutSet.workoutExerciseId),
+    )
+    .where(eq(workoutExercise.workoutId, workoutId));
+  const floor = Math.max(startedAt.getTime(), last?.getTime() ?? 0);
+  return new Date(Math.min(now, Math.max(floor, asked.getTime())));
+}
+
 class AlreadyFinished extends Error {}
 class NothingLogged extends Error {}
 
@@ -1497,8 +1079,6 @@ function storedSummary(w: typeof workout.$inferSelect): FinishSummary {
     unlockedAchievements: [],
   };
 }
-
-type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 /** Exercises touched by a workout — needed before it's deleted. */
 async function exerciseIdsInWorkout(tx: Tx, workoutId: string) {
@@ -1563,61 +1143,3 @@ async function endCoopSessionIfAllFinished(coopSessionId: string) {
     WHERE id = ${coopSessionId}::uuid AND ended_at IS NULL
   `);
 }
-
-/**
- * Keep the co-op participant row's denormalised counters current. The 3-second
- * poll reads only that row, so it must never need to join through sets.
- */
-async function bumpCoopProgress(workoutId: string) {
-  const [w] = await db
-    .select({
-      id: workout.id,
-      userId: workout.userId,
-      coopSessionId: workout.coopSessionId,
-    })
-    .from(workout)
-    .where(eq(workout.id, workoutId))
-    .limit(1);
-  if (!w?.coopSessionId) return;
-
-  const res = await db.execute<{
-    sets: number;
-    volume: number;
-    // A raw `db.execute` bypasses drizzle's column mapping, so this arrives as
-    // the driver's own representation — a string on `pg` — never a Date.
-    last_at: string | Date | null;
-  }>(sql`
-    SELECT
-      COUNT(*)::int AS sets,
-      -- An assisted machine's weight column is help received, not load:
-      -- the same rule sumSetTotals writes the workout's own total by.
-      COALESCE(SUM(${sql.raw(scoringLoadSql("e", "ws"))} * COALESCE(ws.reps, 0)), 0)::real AS volume,
-      MAX(ws.completed_at) AS last_at
-    FROM ${workoutSet} ws
-    JOIN ${workoutExercise} we ON we.id = ws.workout_exercise_id
-    JOIN ${exercise} e ON e.id = we.exercise_id
-    WHERE we.workout_id = ${workoutId}::uuid
-      AND ws.completed_at IS NOT NULL
-      AND ws.set_type <> 'warmup'
-  `);
-  const agg = res.rows[0];
-
-  await db
-    .update(coopParticipant)
-    .set({
-      setsCompleted: agg?.sets ?? 0,
-      volumeKg: agg?.volume ?? 0,
-      // Drizzle calls `.toISOString()` on whatever it's handed here, so the
-      // string the driver returned has to become a Date first — without this
-      // every completed set in a co-op session threw, and the write that
-      // publishes your progress to the room never landed.
-      lastSetAt: agg?.last_at ? new Date(agg.last_at) : null,
-    })
-    .where(
-      and(
-        eq(coopParticipant.coopSessionId, w.coopSessionId),
-        eq(coopParticipant.userId, w.userId),
-      ),
-    );
-}
-

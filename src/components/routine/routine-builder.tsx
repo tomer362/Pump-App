@@ -35,7 +35,7 @@ import { folderRail } from "@/lib/folder-color";
 import type { FolderListItem, FullRoutine } from "@/lib/queries/routine";
 import { cn, haptic, kgToLb, labelize, lbToKg } from "@/lib/utils";
 import { prescribedToken, rpeRangeLabel, uniformRpe } from "@/lib/rpe";
-import { sanitizeDecimalInput, workingSetNumber } from "@/lib/set-input";
+import { sanitizeDecimalInput, workingSetNumber, selectSoon } from "@/lib/set-input";
 import { useMotionPreset } from "@/hooks/use-motion-preset";
 import { REDUCED } from "@/lib/motion";
 import type { SetType } from "@/lib/db/schema";
@@ -878,7 +878,7 @@ function TargetInput({
       inputMode={integer ? "numeric" : "decimal"}
       enterKeyHint="done"
       placeholder={placeholder}
-      onFocus={(e) => requestAnimationFrame(() => e.target.select())}
+      onFocus={(e) => selectSoon(e.target)}
       onChange={(e) => {
         const raw = sanitizeDecimalInput(e.target.value, integer);
         setLocal(raw);

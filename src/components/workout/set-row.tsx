@@ -20,26 +20,13 @@ import {
 } from "@/lib/utils";
 import type { SetType } from "@/lib/db/schema";
 import { rpeSubscript } from "@/lib/rpe";
-import { sanitizeDecimalInput } from "@/lib/set-input";
+import type { LiveSet } from "@/lib/workout-ops";
+import { sanitizeDecimalInput, selectSoon } from "@/lib/set-input";
 import { EASE_OUT_QUART } from "@/lib/motion";
 import { useRemaining } from "./rest-timer";
 
-export type SetDraft = {
-  id: string;
-  position: number;
-  setType: SetType;
-  weightKg: number | null;
-  reps: number | null;
-  seconds: number | null;
-  distanceM: number | null;
-  /** What it felt like, rated by the lifter. */
-  rpe: number | null;
-  /** What the routine prescribed. Rendered as `→8`, never as a rating. */
-  targetRpe: number | null;
-  /** Rest after this set, overriding the exercise's. Null inherits. */
-  restSeconds: number | null;
-  completed: boolean;
-};
+/** A set as the row draws it, with whatever is being typed into it. */
+export type SetDraft = LiveSet;
 
 /**
  * Which value columns an exercise's tracking type puts on the row. Kept here
@@ -833,12 +820,14 @@ function NumberCell({
       onFocus={(e) => {
         focused.current = true;
         // Select-all means overwriting is one tap, not tap-then-clear.
-        requestAnimationFrame(() => e.target.select());
+        selectSoon(e.target);
       }}
       onChange={(e) => {
         // Comma is the decimal separator on most European keypads; stripping
         // it turned "22,5" into 225. See `sanitizeDecimalInput`.
         const raw = sanitizeDecimalInput(e.target.value, integer);
+        // Letters aren't a way to clear a number: this may be a finished set.
+        if (raw === "" && e.target.value !== "") return;
         setLocal(raw);
         onDraft?.(raw);
       }}

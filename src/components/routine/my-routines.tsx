@@ -17,6 +17,8 @@ import { RoutineCard } from "./routine-card";
 import { useCollapsedFolders } from "@/hooks/use-collapsed-folders";
 import { reorderRoutinesInFolder } from "@/lib/actions/routine-folder";
 import { startWorkoutFromRoutine } from "@/lib/actions/workout";
+import { showToast } from "@/components/ui/toast";
+import { STILL_SYNCING, settleEndedWorkouts } from "@/lib/workout-sync";
 import { folderRail } from "@/lib/folder-color";
 import type { FolderListItem, RoutineListItem } from "@/lib/queries/routine";
 import { cn, haptic } from "@/lib/utils";
@@ -181,8 +183,15 @@ function FolderSection({
     if (!folder.nextRoutineId) return;
     haptic.light();
     startTransition(async () => {
-      const res = await startWorkoutFromRoutine(folder.nextRoutineId!, 1);
-      if (res.ok && res.data) router.push(`/workout/${res.data.workoutId}`);
+      try {
+        const res = (await settleEndedWorkouts())
+          ? await startWorkoutFromRoutine(folder.nextRoutineId!, 1)
+          : { ok: false as const, error: STILL_SYNCING };
+        if (res.ok && res.data) router.push(`/workout/${res.data.workoutId}`);
+        else showToast(res.ok ? "Could not start" : res.error);
+      } catch {
+        showToast("Couldn't start. Check your connection and try again.");
+      }
     });
   }
 

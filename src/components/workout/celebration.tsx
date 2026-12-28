@@ -20,9 +20,18 @@ export function WorkoutCelebration({
   unit,
   onDone,
   pending,
+  waiting = false,
+  signedOut = false,
 }: {
   summary: FinishSummary;
   unit: "kg" | "lb";
+  /**
+   * Finished with no signal, so these are the phone's own figures and records
+   * aren't known yet. The rest of this screen fills in when the sync lands.
+   */
+  waiting?: boolean;
+  /** …and it won't land until they sign in again. */
+  signedOut?: boolean;
   onDone: () => void;
   /** The navigation off this screen is in flight. */
   pending?: boolean;
@@ -89,9 +98,13 @@ export function WorkoutCelebration({
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             transition={reduce ? REDUCED : { delay: 0.68, duration: 0.4 }}
-            className="text-text-3 mt-1.5 text-[14px]"
+            className="text-text-3 mt-1.5 text-center text-[14px] text-balance"
           >
-            {hasPr
+            {waiting
+              ? signedOut
+                ? "Saved on this phone. Sign in again to sync it."
+                : "Saved on this phone. It syncs when you have signal, and any records show then."
+              : hasPr
               ? `${summary.prs.length} new record${summary.prs.length === 1 ? "" : "s"}. Big day.`
               : "Logged and saved."}
           </motion.p>
@@ -191,14 +204,21 @@ export function WorkoutCelebration({
           {/* A cold navigation is a round trip the overlay now waits out, so
               the tap needs to show that it landed. */}
           <Button
-            variant="volt"
+            variant={waiting ? "solid" : "volt"}
             size="lg"
             block
             loading={pending}
             onClick={onDone}
           >
-            Done
+            {waiting ? (signedOut ? "Sign in" : "Try now") : "Done"}
           </Button>
+          {/* Every other screen needs the network, so there is nowhere to send
+              them; what they need to know is that leaving is safe. */}
+          {waiting && (
+            <p className="text-text-3 mt-3 text-center text-[13px]">
+              You can close the app.
+            </p>
+          )}
         </motion.div>
       </div>
     </motion.div>

@@ -4,6 +4,7 @@ import "./globals.css";
 import { ServiceWorkerRegistrar } from "@/components/service-worker";
 import { ScrollRestoration } from "@/components/ui/scroll-restoration";
 import { DocumentScrollGuard } from "@/components/ui/document-scroll-guard";
+import { WorkoutSyncRunner } from "@/components/workout/workout-sync-runner";
 import { Toaster } from "@/components/ui/toast";
 
 // Checked in rather than `next/font/google`, which downloads it from Google on
@@ -105,6 +106,7 @@ export default function RootLayout({
             app, above the top of the screen until a reload. */}
         <DocumentScrollGuard />
         <ServiceWorkerRegistrar />
+        <WorkoutSyncRunner />
         {/* The one place a failed background write can say so. */}
         <Toaster />
       </body>

@@ -142,6 +142,7 @@ const cases: [string, () => Promise<unknown>][] = [
       return exerciseQ.searchExercisePage(uid, { limit: 5, after: first.cursor });
     },
   ],
+  ["exercise.getOfflineLibrary", () => exerciseQ.getOfflineLibrary(uid)],
   ["exercise.getRecentExercises", () => exerciseQ.getRecentExercises(uid)],
   [
     // Different SQL from the line above: the name filter is gone and the limit

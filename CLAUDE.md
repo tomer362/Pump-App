@@ -25,7 +25,7 @@ Translated from the original Hebrew note; all of it is implemented.
 | 1 | Build a routine (template) | `/routines/new`, `components/routine/routine-builder.tsx` |
 | 2 | Log a workout | `/workout/[id]`, `components/workout/workout-screen.tsx` |
 | 3 | Workout history | `/history`, `/history/[id]` — every set, exercise (add/replace/reorder/remove) and the name/date/duration correctable after the fact (`lib/actions/history-edit.ts`) |
-| 4 | Add/remove sets mid-workout | `set-row.tsx`, `addSet`/`removeSet` |
+| 4 | Add/remove sets mid-workout | `set-row.tsx`, the `set.add`/`set.remove` ops (`lib/workout-ops.ts`) |
 | 5 | Custom exercises | `createCustomExercise`, exercise picker |
 | 6 | Rest timer auto-starts on set completion | `components/workout/rest-timer.tsx` |
 | 7 | Accounts | Google OAuth only (`lib/auth.ts`) |
@@ -41,6 +41,7 @@ Translated from the original Hebrew note; all of it is implemented.
 | 17 | Weekly per-muscle volume | `getMuscleVolume`, `components/stats/muscle-volume-chart.tsx` |
 | 18 | Quick-log a set outside a workout | `lib/actions/quick-log.ts`, `components/exercise/quick-log-{dock,sheet}.tsx` |
 | 19 | Export your history (CSV/JSON) | `/settings` (everything), `/exercises/[id]` download icon (one lift); `lib/history-export.ts` |
+| 20 | Log and finish a workout with no signal | "The live workout is offline-first" below |
 
 Exercises is the fourth tab; **Stats** is a button in its nav bar, plus a row on
 the profile. The library and the per-exercise page (charts, rep maxes, records)
@@ -66,6 +67,66 @@ realtime, scheduled, or background.**
 **Denormalised-by-design:** `workout.totalVolumeKg/totalSets/totalReps/prCount`
 and `coop_participant.setsCompleted/volumeKg` are written at mutation time so
 the feed, history and co-op poll never re-aggregate over sets.
+
+---
+
+## The live workout is offline-first
+
+Gyms are where the signal isn't. Every change on the workout screen used to be
+a fire-and-forget server action: a failed tick was *reverted*, and a failed
+weight stayed on screen until a reload lost it. Now:
+
+> what you see = the last state the server confirmed + your unsynced changes
+
+- **One pure function applies a change** (`applyOp`, `lib/workout-ops.ts`), for
+  the tap, for the rebuild after a reload and for the merge of a server
+  snapshot, so they can't disagree. A new control on that screen is a new op:
+  its type and `applyOp` case, its schema (`lib/workout-op-schema.ts`), its
+  write (`lib/workout-mutations.ts`), then `commit({ t: … })`. Never a server
+  action from the screen: it would bypass the queue and be lost offline.
+- **Ops carry absolute values and phone-minted uuids.** A set added offline can
+  be edited before the server has heard of it.
+- **The queue is `localStorage`** (`pump.live.<id>`, `lib/workout-outbox.ts`),
+  because it is synchronous: a tick survives the app being killed straight
+  after. If the write is refused it runs from memory and the status sheet says
+  so.
+- **`POST /api/workout/sync` is a route, not an action.** An action's id changes
+  with a deploy, which would strand a saved queue; actions also run one at a
+  time with no timeout, so one hung request held up every later write.
+- **Exactly once.** `workout_sync_cursor` holds the last applied `seq` per
+  phone, under the workout's row lock, so a retry after a lost reply is skipped
+  and a late old request can't overwrite a newer value. `workout.revision` says
+  whether a payload or the phone's record is newer: a cached page is older than
+  what already synced. Anything that writes to a live workout bumps it
+  (`bumpRevision`).
+- **Nothing is dropped except by an answer.** Only our own JSON shape counts as
+  one; a captive portal's cheerful 200 is "no signal". `navigator.onLine ===
+  false` skips a try, `true` is never believed. One bad op is refused alone and
+  reported, and the rest go on. If the session expires the queue waits; another
+  account's queue is never sent.
+- **The runner is not a poll** (`lib/workout-sync.ts`, mounted in the root
+  layout). It wakes on a change, `online`, the app becoming visible and app
+  start, and backs off 2 s → 60 s only while something is pending and the app
+  is on screen. `offline-sim` asserts that it is quiet otherwise.
+- **Finish and discard are the last op.** The workout ends on the phone, at the
+  time it was tapped, with a local summary (`localSummary`); records,
+  achievements and the feed post come with the sync. Until then that workout
+  reopens as its summary, and every start control awaits
+  `settleEndedWorkouts()`, because the server still allows one live workout.
+- **Status is a neutral cloud in the header, never a toast and never volt.** Lost
+  signal is the gym's normal state, not an event.
+- **The service worker caches one page.** `/workout/[id]` for the running
+  session (network first, 4 s, then the copy) and the hashed `/_next/static/*`
+  it needs; the copy is deleted on finish, discard and sign-out. Every other
+  page load that fails gets `public/offline.html`. Don't widen it: other routes
+  are per-user server renders, and a stale one looks like lost data. Production
+  only, so test it under `next start`.
+- **The picker falls back to a library copy** (`lib/offline-library.ts`,
+  refreshed at most daily from the workout screen). "Previous" stays blank for
+  an exercise added offline until it syncs.
+- **Still needs signal:** starting a workout, quick-log, history edits, the
+  finish photo, creating a custom exercise. Nothing syncs while the app is
+  closed: iOS has no background sync.
 
 ---
 
@@ -153,7 +214,7 @@ HTML overlay and could label no axis at all.
 - `viewport-fit=cover` is set; every bottom-docked control needs `pb-safe`/`mb-safe`.
 - Primary actions live in the **bottom third**. Tab bar, set checkmarks, timer, finish.
 - Inputs ≥16 px font-size — anything smaller triggers iOS zoom-on-focus.
-- `inputmode="decimal"|"numeric"` on every numeric field; select-all on focus.
+- `inputmode="decimal"|"numeric"` on every numeric field; select-all on focus. Through `selectSoon` (`lib/set-input.ts`), never a bare `requestAnimationFrame(() => el.select())`: `select()` on a field that has since lost focus takes it back, and what was typed into the exercise search wiped the reps of a set just ticked.
 - `useKeyboardInset()` for anything docked near the bottom of a form. iOS does not resize the layout viewport for the keyboard.
 - **The keyboard's height is `innerHeight − vv.height`; subtract `vv.offsetTop` only to place fixed chrome.** Typing re-reveals the caret, which pans the visual viewport, and the pan is not the keyboard. The workout screen padded itself by the pan-aware figure, so on every keystroke the "keyboard" shrank under the 120 px threshold and read closed: the padding collapsed and regrew, the jump pill flashed, and `DocumentScrollGuard` snapped the document back for the next key to pan again. `lib/keyboard.ts` holds both readings; padding inside the page uses `useKeyboardInset({ panAware: false })`, and the guard asks `keyboardHeight()`.
 - **And `innerHeight` is not a fixed reference: subtract from the height seen before editing.** An installed iOS 26 PWA shrinks `innerHeight` (and `100dvh`) *with* `vv.height` when the keyboard opens, so `innerHeight − vv.height` read 0 with the keyboard up. On a set row low on the screen that was a bounce per digit: iOS scrolls the document a few px on every keystroke to keep the caret clear of the keyboard, `DocumentScrollGuard` — told the keyboard was closed — put it back to zero, and the next key scrolled it again. `layoutHeightOf` substitutes the height last read with no field focused (same width only, so a rotation doesn't reuse it), and the guard also stands down whenever `editingText()` is true: focus is a fact, the viewport arithmetic is a guess. `scripts/keyboard-sim.mjs` is the regression test — it models the keyboard in Chromium along every axis iOS has varied on (which height shrinks, and whether the reveal pans, scrolls `#app-scroll` or scrolls the document) and fails if a field moves while you type in it.
@@ -572,10 +633,10 @@ in-app bar stays the source of truth.
 
 `workout-hide` (app came back) deliberately does **not** cancel the armed alarm —
 only `workout-end` does. Opening Pump mid-rest and putting it away again must not
-lose the alert. `endWorkoutActivity()` is called from the finish action's success
-path and from discard, the only two places that know the session stopped being
-live; the finish call happens before the celebration, which is dismissed by a tap
-that may never come. It also cancels the scheduled chime — the fourth thing a
+lose the alert. `endWorkoutActivity()` is called as `WorkoutEnded` mounts
+(`components/workout/workout-ended.tsx`), the one screen a session becomes when it
+is finished or discarded, with or without signal; not when the celebration is
+dismissed, which takes a tap that may never come. It also cancels the scheduled chime — the fourth thing a
 finished session leaves running, and the only one that would make a noise — so
 "the workout is over" stays a single call.
 
@@ -743,7 +804,7 @@ iOS Safari doesn't implement it, so never make a haptic the sole feedback.
 - **The bar is summoned, not shown.** Visibility used to be the same bit as "a rest is running": ticking a set called `timer.start()` and the panel docked itself over the bottom of the set table for the whole two minutes — over the rows you are reading and the inputs you are typing the next set into. The clock is not the panel. `restBarFor` in `workout-screen.tsx` holds the `endsAt` the bar is open for (an `endsAt`, never a boolean, so a *new* rest cannot inherit the previous one's open state), the running `RestStrip` is what opens it, and `RestTimerPanel` puts itself away on a capture-phase `pointerdown` outside it or on any scroll — capture, because that dismissal has to land before whatever you tapped runs, and because `scroll` doesn't bubble to the one scroller in the root layout. The rest carries on underneath: only the panel closes. Read `restBarOpen`, which derives from the store, never `restBarFor` alone — a rest that runs out auto-clears 2.5 s later, and the stale `endsAt` would suppress the jump pill for the rest of the session. That pill now stands down for the panel being *open*, not for a rest existing.
 - **A sheet that commits as you tap needs a `dismissLabel`.** `Sheet` has no corner X on purpose — the dismiss belongs in the thumb zone — but that left the settings sheets (exercise options, set options, the plate calculator, the builder's exercise and About sheets) dismissible only by dragging the handle, tapping the backdrop or Escape, none of which is drawn on the screen. So the sheet read as having no way out, and on the About sheet the handle is scrolled away from the prose anyway. The button is neutral, not volt: nothing is being committed — every control in those sheets has already written — and it is skipped entirely for a sheet with a real footer action or one that closes on the choice you make (the rest sheet, both RPE sheets).
 - **The destructive control in an options sheet lives in its header, not at its foot.** Removing an exercise sat under rest, order, superset, interval and a note — in the workout screen, in the routine builder, and (shorter, but the same shape) on `/exercises/[id]`. It is the one thing somebody opens that sheet in a hurry for, and it was the one thing off the bottom of a phone. `Sheet` therefore takes a `titleAction`, rendered flush right in the title row, and each of those three passes a red trash `IconButton` into it; the full-width danger button below is gone, so there is exactly one way to remove and it is always on screen. Mid-workout it is the only control on that screen that destroys logged work with no undo, so it confirms — **but only when there is something to lose**: `loggedSets()` (a typed number, a rating or a completion — not a rest override or a set type, which the next block recreates anyway) decides between a confirm sheet and removing on the tap. On `/exercises/[id]` the icon opens the existing *archive* confirmation unchanged: a trash glyph is the affordance, and the copy is where "your history stays exactly as it is" gets said.
-- **Replacing an exercise asks whether the logged sets come with it.** `replaceWorkoutExercise` cleared every value on the block, always — right for a squat swapped for a plank, wrong for the case that actually happens, which is a barbell row swapped for a chest-supported row two sets in. `keepValues` is the answer to that question, and the **server decides whether to honour it**: the keep is refused across a change of tracking type whatever the client sent, because the columns differ and an `assist_reps` load means the opposite of a `weight_reps` one. Kept means the `workoutSet` update is skipped entirely — `estimated1rm` included, which is still correct precisely because weight, reps and the tracking type are all unchanged. The set *rows* survive either way, which is what makes a session carrying more sets than the routine prescribed safe: all of them keep their values. The action returns the sets in full rather than their ids, so the screen rebuilds the block from what happened instead of from what it hoped; `notes` and the interval prescription are still cleared in both cases, because a cue or a work/rest countdown is per-movement even when the numbers aren't. The screen only raises the sheet when both halves hold — `loggedSets(block).length > 0` and the picked row's `trackingType` matching — which is why `ExercisePicker.onConfirm` hands back the chosen `ExerciseListItem`s alongside the ids. An exercise created inline has no row to hand back, so that path clears, as it always did.
+- **Replacing an exercise asks whether the logged sets come with it.** `replaceWorkoutExercise` cleared every value on the block, always — right for a squat swapped for a plank, wrong for the case that actually happens, which is a barbell row swapped for a chest-supported row two sets in. `keepValues` is the answer to that question, and the **server decides whether to honour it**: the keep is refused across a change of tracking type whatever the client sent, because the columns differ and an `assist_reps` load means the opposite of a `weight_reps` one. Kept means the `workoutSet` update is skipped entirely — `estimated1rm` included, which is still correct precisely because weight, reps and the tracking type are all unchanged. The set *rows* survive either way, which is what makes a session carrying more sets than the routine prescribed safe: all of them keep their values. On the phone `applyOp` makes the same decision through the same `canKeepValues`, and the sync answers a replace with a full snapshot, so the screen ends on what happened instead of on what it hoped; `notes` and the interval prescription are still cleared in both cases, because a cue or a work/rest countdown is per-movement even when the numbers aren't. The screen only raises the sheet when both halves hold — `loggedSets(block).length > 0` and the picked row's `trackingType` matching — which is why `ExercisePicker.onConfirm` hands back the chosen `ExerciseListItem`s alongside the ids. An exercise created inline has no row to hand back, so that path clears, as it always did.
 - **The plate calculator is offered on a bar you load, and nowhere else** (`lib/equipment.ts`). Its whole arithmetic is `(target − bar) / 2`, so on a dumbbell incline press or a dumbbell curl it was answering a question the exercise never asked. `hasLoadablePlates` is `barbell` or `smith` — `machine` covers selectorised stacks as well as plate-loaded ones and nothing on the row can tell them apart, and `equipment: "plate"` in this library means an exercise performed *holding* a plate (Plate Pinch, Svend Press, Russian Twist), not a plate-loaded machine. It is a pure module of its own rather than an export of `plate-calculator.tsx`, which is behind a `dynamic()` import so it stays out of the first paint of the one screen that is a sweaty thumb waiting.
 - **The reorder sheet commits on close, not on each drop.** Writing through per drop re-ordered the full exercise blocks live *behind* the modal — tall rows sliding about on a screen that is mostly numeric inputs. The drag is local state inside `ReorderList`, the order reaches the parent through a ref (no re-render per intermediate position), and `closeReorder` commits — from the Done button and from `onClose`, which `Sheet` does route backdrop and Escape through, so dismissing never loses the change.
 - **`data-set-id` wraps the set row alone, not the row plus its rest strip.** `useScrollWatch` and `jumpToSet` both ask "where is the set I owe", and a box 40 px taller would answer with the gap after it.
@@ -753,7 +814,7 @@ iOS Safari doesn't implement it, so never make a haptic the sole feedback.
 - **Anything that speaks for several sets uses `rpeRangeLabel`, not `sets[0]`.** The builder's card header read the first set's prescription, so a lift ramping 7/8/9 announced itself as "RPE 7" — and the exercise-level picker lit its `—` chip for a mixed fold, claiming "no prescription" about an exercise that had three. Mixed values are not hypothetical: `saveWorkoutAsRoutine`, the JSON import and `routine-prompt` all produce them. That control still writes every set at once (the common case, "3×8 @ 8") and now says so; a ramp is set on the row's own RPE cell.
 - **A finished workout is corrected through its own path, never through `updateSet`.** `updateSet` and `updateSets` refuse anything but RPE once `ended_at` is set (`changesScoredValues`), and carry the same rule as a predicate on the UPDATE itself (`setStillLive`) so a finish committing between the guard and the write still wins. They used to accept anything, so a fire-and-forget write still in flight when Finish was tapped — or one from a second tab — left `total_volume_kg`, `total_sets` and the records describing rows that no longer existed. `tests/workout-finish.test.ts` pins it. But "nothing may change" left a typo'd 1000 kg set holding a record forever, so `/history/[id]` edits through `lib/actions/history-edit.ts` instead — `editLoggedSet`, `addLoggedSet`, `deleteLoggedSet` — which lock the workout row (two tabs serialise) and re-derive *in the same transaction*: `rollUpWorkout` (`lib/workout-rollup.ts`, shared with quick-log) for the totals, `recalculatePersonalRecords` for the exercise and `pr_count`, and the co-op participant's counters. The UI is the whole row as the tap target, opening one sheet (performed/skipped, set type, the exercise's own value steppers from `set-value-field.tsx`, RPE) with an explicit Save in the footer — a draft, not commit-on-blur, because each save is a record rebuild and a half-typed "1" on the way to "120" would briefly un-PR you. Delete is the title-row trash and confirms in place; the workout's last set is refused (delete the workout instead). A set marked performed after the fact takes `ended_at` as its completion, inside the window the page's PR badge reads. Achievements are not revoked. `tests/history-edit.test.ts` pins it.
 - **`finishWorkout` claims the row before it reads a set, and finishing twice is not an error.** The first statement in its transaction is `UPDATE workout SET ended_at … WHERE ended_at IS NULL RETURNING`; a racing second finish waits on that row lock and then matches nothing, so records, the post and achievements are written once. A finish whose response was lost (gym wifi) has committed, so the retry answers `ok` with the stored counters (`storedSummary`, no PRs, no achievements — those were announced by the call that really finished it) and the lifter lands on the celebration instead of on "Workout already finished" with no way forward. The co-op close and `grantAchievements` run after the commit and are each caught: the workout is saved by then, and reporting "Couldn't save" about it is what sent people back to retry.
-- **A finished session's pill is put away on the client, not left to the layout.** `ActiveWorkoutPill` is rendered by the `(app)` layout, and in a production build the Router Cache serves that layout from while the session was live — so after Finish → Done the volt pill docked over the finished workout's own `/history/[id]` and kept ticking until a reload (reproduces only under `next start`; dev mode re-renders the layout). Finish and discard call `markWorkoutEnded` (`lib/ended-workouts.ts`, `sessionStorage` under `pump.ui.`), and the pill renders nothing for a latched id and `router.refresh()`es once — from an `(app)` route, so it never races the celebration the way a refresh from the workout screen did.
+- **A finished session's pill is put away on the client, not left to the layout.** `ActiveWorkoutPill` is rendered by the `(app)` layout, and in a production build the Router Cache serves that layout from while the session was live — so after Finish → Done the volt pill docked over the finished workout's own `/history/[id]` and kept ticking until a reload (reproduces only under `next start`; dev mode re-renders the layout). The sync runner calls `markWorkoutEnded` (`lib/ended-workouts.ts`, `sessionStorage` under `pump.ui.`) once a finish or discard lands — until then the pill reads "Finished · waiting to sync" from the phone's own record — and the pill renders nothing for a latched id and `router.refresh()`es once — from an `(app)` route, so it never races the celebration the way a refresh from the workout screen did.
 - **The `@–` placeholder on a completed set row is the affordance, not decoration.** The subscript used to appear only once a rating existed, so the gesture that sets one was advertised by nothing but its own result and the feature read as absent. A completed set therefore always shows one of `@8` or `@–`, and an *un*completed set shows `→8` when a routine prescribed one — so the gesture is advertised before the set too, which is when the prescription is worth reading. There is no one-tap version of this control: nine half-points at the 44 px minimum is 396 px of chips, so it is a sheet — and effort comes first in that sheet, above set type, because set type is decided once and usually inherited from the routine. Same arithmetic is why the builder prescribes through a sheet rather than a strip of chips on the row.
 - **The load multiplier scales weights and nothing else — least of all the prescribed effort.** RPE maps to a percentage of 1RM differently at every rep count, so any arithmetic on it in `LoadPicker` would be invented. The copy has to say so: "sets and reps stay as written" quietly implied the prescription still held at 80%, when a set written `@8` lifted that light feeling easier *is* the deload.
 - Server actions return `ActionResult<T>` (`{ok:true,data} | {ok:false,error}`) — never throw for expected failures.
@@ -765,7 +826,8 @@ iOS Safari doesn't implement it, so never make a haptic the sole feedback.
 - **A failed background write says so.** `components/ui/toast.tsx` is the one
   feedback channel (mounted once in the root layout); `watchAction(promise,
   onFail)` routes a fire-and-forget action through it and is where the
-  optimistic state gets rolled back. Neutral surface, never volt: a toast
+  optimistic state gets rolled back. Not on the live workout, where a failed
+  write is queued and never rolled back. Neutral surface, never volt: a toast
   reports state, it is not state that matters.
 - **Anything that clears itself after a delay is `useTransient`** — a
   "Copied" tick, a row flash, a superset cue. A hand-rolled
@@ -929,6 +991,7 @@ node scripts/smoke.mjs         # every route + two-user social/co-op flow + mid-
 node scripts/check-authz.mjs   # sign in as B, call actions against A's ids, assert refusal
 node scripts/ux-audit.mjs      # touch-target/ergonomics audit of every route at an iPhone viewport
 node scripts/keyboard-sim.mjs  # type into set rows under a simulated iOS keyboard; fails if the page moves
+node --env-file=.env.local scripts/offline-sim.mjs # after `pnpm build`: a workout through refused, hung, dropped and captive-portal connections, then compares the database with the screen
 node scripts/generate-icons.mjs # regenerate PWA PNGs from public/icon.svg
 node scripts/generate-sounds.mjs # regenerate public/sounds (rest chime + keep-alive loop)
 ```

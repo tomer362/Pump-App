@@ -11,6 +11,7 @@ import { Sheet } from "@/components/ui/sheet";
 import { LoadPickerSheet } from "@/components/workout/load-picker";
 import { copyRoutine, deleteRoutine } from "@/lib/actions/routine";
 import { startWorkoutFromRoutine } from "@/lib/actions/workout";
+import { STILL_SYNCING, settleEndedWorkouts } from "@/lib/workout-sync";
 import type { FolderListItem } from "@/lib/queries/routine";
 import { haptic } from "@/lib/utils";
 
@@ -57,12 +58,19 @@ export function RoutineActions({
   async function start(mult: number) {
     setBusy(true);
     setError(null);
-    const res = await startWorkoutFromRoutine(routineId, mult);
-    if (res.ok && res.data) router.push(`/workout/${res.data.workoutId}`);
-    else {
+    try {
+      const res = (await settleEndedWorkouts())
+        ? await startWorkoutFromRoutine(routineId, mult)
+        : { ok: false as const, error: STILL_SYNCING };
+      if (res.ok && res.data) {
+        router.push(`/workout/${res.data.workoutId}`);
+        return;
+      }
       setError(res.ok ? "Could not start" : res.error);
-      setBusy(false);
+    } catch {
+      setError("Couldn't start. Check your connection and try again.");
     }
+    setBusy(false);
   }
 
   async function share() {

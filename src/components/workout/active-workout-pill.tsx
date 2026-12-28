@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import { motion, AnimatePresence } from "motion/react";
 import { ChevronRight } from "lucide-react";
@@ -11,6 +11,7 @@ import { SPRING } from "@/lib/motion";
 import { REDUCED } from "@/lib/motion";
 import { useMotionPreset } from "@/hooks/use-motion-preset";
 import { useWorkoutEnded } from "@/lib/ended-workouts";
+import { readRecord, subscribeOutbox, viewOf } from "@/lib/workout-outbox";
 
 /**
  * Persistent "you have a workout running" bar. Sits directly above the tab bar
@@ -34,6 +35,21 @@ export function ActiveWorkoutPill({
     if (ended) router.refresh();
   }, [ended, router]);
 
+  // What this phone knows and the server may not yet: sets logged without
+  // signal, or that the session is already over.
+  const record = useSyncExternalStore(
+    subscribeOutbox,
+    () => readRecord(workout.id),
+    () => null,
+  );
+  const over = record?.ending ?? null;
+  const logged = record
+    ? viewOf(record).blocks.reduce(
+        (n, b) => n + b.sets.filter((s) => s.completed).length,
+        0,
+      )
+    : workout.completedSets;
+
   // Redundant while you're already looking at the workout.
   const onWorkoutScreen = pathname.startsWith("/workout/");
 
@@ -52,7 +68,9 @@ export function ActiveWorkoutPill({
             className="press bg-volt mx-auto flex max-w-lg items-center gap-3 rounded-field px-4 py-2.5 text-black"
           >
             <span className="relative flex size-2.5 shrink-0">
-              <span className="absolute inline-flex size-full animate-ping rounded-full bg-black/40" />
+              {!over && (
+                <span className="absolute inline-flex size-full animate-ping rounded-full bg-black/40" />
+              )}
               <span className="relative inline-flex size-2.5 rounded-full bg-black" />
             </span>
             <span className="min-w-0 flex-1">
@@ -60,13 +78,17 @@ export function ActiveWorkoutPill({
                 {workout.name}
               </span>
               <span className="block text-[11px] leading-tight font-medium opacity-70">
-                {workout.completedSets} set{workout.completedSets === 1 ? "" : "s"} logged
+                {over
+                  ? `${over.kind === "finish" ? "Finished" : "Discarded"} · waiting to sync`
+                  : `${logged} set${logged === 1 ? "" : "s"} logged`}
               </span>
             </span>
-            <Elapsed
-              start={workout.startedAt}
-              className="num text-[17px] font-bold"
-            />
+            {!over && (
+              <Elapsed
+                start={workout.startedAt}
+                className="num text-[17px] font-bold"
+              />
+            )}
             <ChevronRight className="size-4 shrink-0 opacity-60" strokeWidth={2.5} />
           </Link>
         </motion.div>

@@ -10,6 +10,7 @@ import {
   getExerciseAlternatives,
   getExercisesByIds,
   getImportedMatches,
+  getOfflineLibrary,
   getRecentExercises,
   getReplacementSuggestions,
   searchExercisePage,
@@ -17,6 +18,7 @@ import {
   type ExerciseFilters,
   type ExerciseListItem,
   type ExercisePage,
+  type OfflineLibraryRow,
 } from "@/lib/queries/exercise";
 import type { ExerciseAboutSheetData } from "@/components/exercise/exercise-about";
 
@@ -196,6 +198,12 @@ export async function getReplacementSuggestionsAction(
   if (!me) return [];
   if (!isUuid(exerciseId)) return [];
   return getReplacementSuggestions(me.id, exerciseId);
+}
+
+/** The caller's own copy of the library, for a picker with no signal. */
+export async function getOfflineLibraryAction(): Promise<OfflineLibraryRow[]> {
+  const me = await getCurrentUser();
+  return me ? getOfflineLibrary(me.id) : [];
 }
 
 /** Names and metadata for the ids a user just selected in a picker. */

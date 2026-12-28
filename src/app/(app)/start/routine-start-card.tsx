@@ -7,6 +7,7 @@ import { Percent, Play } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { LoadPickerSheet } from "@/components/workout/load-picker";
 import { startWorkoutFromRoutine } from "@/lib/actions/workout";
+import { STILL_SYNCING, settleEndedWorkouts } from "@/lib/workout-sync";
 import type { RoutineListItem } from "@/lib/queries/routine";
 import { haptic } from "@/lib/utils";
 import { rpeRangeLabel } from "@/lib/rpe";
@@ -29,7 +30,9 @@ export function RoutineStartCard({
     setLoading(true);
     setError(null);
     try {
-      const res = await startWorkoutFromRoutine(routine.id, mult);
+      const res = (await settleEndedWorkouts())
+        ? await startWorkoutFromRoutine(routine.id, mult)
+        : { ok: false as const, error: STILL_SYNCING };
       if (res.ok && res.data) {
         router.push(`/workout/${res.data.workoutId}`);
         return;

@@ -61,3 +61,17 @@ export function alignPrevious<P extends PreviousLike>(
     s.setType === "warmup" ? (warmups[w++] ?? null) : (working[k++] ?? null),
   );
 }
+
+/**
+ * Select a field's contents on focus, so typing overwrites them.
+ *
+ * It has to wait a frame, or the tap that focused the field puts the caret
+ * back. By then the lifter may have moved on, and `select()` on a field that
+ * lost focus takes it back: what they typed into the exercise search landed in
+ * the reps of a set they had just ticked, and wiped them.
+ */
+export function selectSoon(el: HTMLInputElement) {
+  requestAnimationFrame(() => {
+    if (document.activeElement === el) el.select();
+  });
+}
