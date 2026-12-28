@@ -134,6 +134,13 @@
       "when": 1790155281136,
       "tag": "0018_user_week_start",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1798445100196,
+      "tag": "0019_account_deletion",
+      "breakpoints": true
     }
   ]
 }

@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { NavBar } from "@/components/ui/nav-bar";
 import { Card, FieldLabel } from "@/components/ui/primitives";
 import { HistoryExportButtons } from "@/components/history/export-history";
@@ -12,6 +13,7 @@ export default async function SettingsPage() {
     <div className="pb-8">
       <NavBar title="Settings" back="/profile" />
       <SettingsForm
+        userId={me.id}
         name={me.name}
         bio={me.bio}
         unit={me.unit}
@@ -30,6 +32,12 @@ export default async function SettingsPage() {
           <p className="text-[15px]">Export workout history</p>
           <HistoryExportButtons />
         </Card>
+        <Link
+          href="/settings/delete"
+          className="press text-danger tap mt-4 flex w-full items-center justify-center text-[15px]"
+        >
+          Delete account
+        </Link>
       </div>
     </div>
   );

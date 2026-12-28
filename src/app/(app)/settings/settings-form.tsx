@@ -32,6 +32,7 @@ function restChips(current: number) {
 }
 
 export function SettingsForm({
+  userId,
   name: initialName,
   bio: initialBio,
   unit: initialUnit,
@@ -42,6 +43,7 @@ export function SettingsForm({
   image: initialImage,
   uploadsEnabled,
 }: {
+  userId: string;
   name: string;
   bio: string | null;
   unit: "kg" | "lb";
@@ -100,7 +102,7 @@ export function SettingsForm({
                 else router.refresh();
               });
             }}
-            prefix="avatars"
+            prefix={`u/${userId}/avatars`}
             shape="circle"
             label="Upload a photo"
           />

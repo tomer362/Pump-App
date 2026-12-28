@@ -22,7 +22,7 @@ export function PhotoInput({
 }: {
   value: string | null;
   onChange: (url: string | null) => void;
-  /** Blob pathname prefix, e.g. "avatars" or "workouts". */
+  /** `u/<own user id>/avatars` or `…/workouts` — the server refuses others. */
   prefix: string;
   shape?: "rect" | "circle";
   label?: string;

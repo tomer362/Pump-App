@@ -1,9 +1,13 @@
 import { handleUpload, type HandleUploadBody } from "@vercel/blob/client";
+import { after } from "next/server";
 import { getCurrentUser } from "@/lib/session";
 import { rateLimit } from "@/lib/actions/rate-limit";
+import { drainBlobDeletions } from "@/lib/blob-cleanup";
 import {
   IMAGE_CONTENT_TYPES,
   MAX_UPLOAD_BYTES,
+  UPLOAD_TOKEN_TTL_MS,
+  isOwnUploadPath,
   uploadsEnabled,
 } from "@/lib/blob";
 
@@ -29,9 +33,12 @@ export async function POST(request: Request) {
     const result = await handleUpload({
       body,
       request,
-      onBeforeGenerateToken: async () => {
+      onBeforeGenerateToken: async (pathname) => {
         const me = await getCurrentUser();
         if (!me) throw new Error("Not signed in");
+        if (!isOwnUploadPath(pathname, me.id)) {
+          throw new Error("Pathname is outside the caller's folder");
+        }
         // Each token is a 4 MB upload against the deployment's one shared
         // Blob allowance; a photo a workout is the honest ceiling.
         const limited = await rateLimit(me.id, "blob_upload", {
@@ -45,6 +52,10 @@ export async function POST(request: Request) {
           // Random suffix: without it a second upload to the same pathname
           // would overwrite the first, and pathnames are caller-supplied.
           addRandomSuffix: true,
+          validUntil: Date.now() + UPLOAD_TOKEN_TTL_MS,
+          // The default is a month, which is how long a cache could go on
+          // serving a photo whose owner has deleted their account.
+          cacheControlMaxAge: 24 * 60 * 60,
           // Carried back on completion so a leaked token can't attribute an
           // upload to somebody else.
           tokenPayload: JSON.stringify({ userId: me.id }),
@@ -56,6 +67,13 @@ export async function POST(request: Request) {
         // client persists the returned URL through a server action instead.
       },
     });
+
+    // Files of deleted accounts still waiting to go. Usually an empty table.
+    after(() =>
+      drainBlobDeletions().catch((err) =>
+        console.error("[pump] photo cleanup failed:", err),
+      ),
+    );
 
     return Response.json(result);
   } catch (err) {

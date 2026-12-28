@@ -85,6 +85,16 @@ export const auth = betterAuth({
     cookieCache: { enabled: true, maxAge: 5 * 60 },
   },
 
+  /**
+   * Better Auth's own profile endpoint. Nothing here calls it, and it writes
+   * `image` with no check at all, which walks straight past `setAvatar`.
+   *
+   * Its `/delete-user` needs no entry: it answers 404 unless `user.deleteUser`
+   * is enabled, and it must stay that way. It accepts a day-old session and
+   * runs none of the cleanup in `lib/account-deletion.ts`.
+   */
+  disabledPaths: ["/update-user"],
+
   user: {
     additionalFields: {
       username: { type: "string", required: false, input: false },

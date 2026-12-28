@@ -1763,6 +1763,7 @@ export function WorkoutScreen({
         open={finishing}
         onClose={() => setFinishing(false)}
         workoutId={workout.id}
+        userId={currentUserId}
         defaultName={name}
         defaultNote={note}
         unit={unit}

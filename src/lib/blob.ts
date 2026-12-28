@@ -24,6 +24,32 @@ export const IMAGE_CONTENT_TYPES = [
 export const MAX_UPLOAD_BYTES = 4 * 1024 * 1024;
 
 /**
+ * How long an upload token works. Short, because a token outlives the account
+ * it was issued to — `lib/blob-cleanup.ts` waits this out before it calls a
+ * deleted account's folder empty.
+ */
+export const UPLOAD_TOKEN_TTL_MS = 5 * 60 * 1000;
+
+/**
+ * Every upload is filed under its owner. The URL is otherwise the only record
+ * of a file, and once a row stops pointing at it (a replaced avatar, a photo
+ * picked and not saved) nothing could say whose it was — or delete it with the
+ * account.
+ */
+export function userBlobPrefix(userId: string) {
+  return `u/${userId}/`;
+}
+
+/** The pathname is caller-supplied, so it is matched whole, not by prefix. */
+export function isOwnUploadPath(pathname: string, userId: string) {
+  const prefix = userBlobPrefix(userId);
+  return (
+    pathname.startsWith(prefix) &&
+    /^(avatars|workouts)\/[\w-]+\.jpg$/.test(pathname.slice(prefix.length))
+  );
+}
+
+/**
  * Every URL that reaches a write action is caller-supplied — the client
  * uploads directly and then hands back what it got. Without this check the
  * "save my avatar" action would happily store any remote URL, which is an
@@ -40,4 +66,16 @@ export function isBlobUrl(url: string) {
   } catch {
     return false;
   }
+}
+
+/**
+ * A file this user uploaded. What every write action checks: somebody else's
+ * photo is a perfectly good Blob URL, and storing it would tie their file to
+ * your account.
+ */
+export function isOwnBlobUrl(url: string, userId: string) {
+  return (
+    isBlobUrl(url) &&
+    new URL(url).pathname.startsWith(`/${userBlobPrefix(userId)}`)
+  );
 }

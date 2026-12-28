@@ -16,6 +16,8 @@
  */
 import { chromium, devices } from "playwright";
 import { globSync, readFileSync } from "node:fs";
+import { config } from "dotenv";
+import pg from "pg";
 
 const BASE = process.env.BASE_URL ?? "http://localhost:3000";
 const CHROMIUM =
@@ -1079,6 +1081,147 @@ try {
 
   await a.ctx.close();
   await b.ctx.close();
+
+  // Account deletion. It takes no id, so "delete A" can't even be expressed —
+  // what is left to attack is a session that is too old, the username typed as
+  // confirmation, and the endpoints Better Auth ships beside ours. All of it
+  // is fired from a throwaway account, which really is deleted at the end.
+  console.log("→ C tries to delete an account it shouldn't");
+  const stamp = Date.now();
+  const cUser = {
+    email: `authz-c-${stamp}@example.com`,
+    password: "devpassword123",
+    name: `Authz C ${stamp}`,
+  };
+  const c = await session(cUser);
+  const cOther = await session(cUser);
+  config({ path: ".env.local", quiet: true });
+  const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+  const one = async (text, values) => (await pool.query(text, values)).rows[0];
+  const userRow = (email) =>
+    one(`SELECT id, username FROM "user" WHERE email = $1`, [email]);
+  try {
+    const cRow = await userRow(cUser.email);
+    const aRow = await userRow(USERS[0].email);
+    requireFixture(cRow?.username && aRow?.username, "C or A has no username");
+
+    await c.page.goto(`${BASE}/settings/delete`, { waitUntil: "networkidle" });
+    const deleteId = actionIdsFromManifest("src/lib/actions/account.ts", [
+      "deleteMyAccount",
+    ]).get("deleteMyAccount");
+    requireFixture(Boolean(deleteId), "deleteMyAccount not in the dev manifest");
+    const tryDelete = (page, input) =>
+      postAction(page, `${BASE}/settings/delete`, deleteId, [input]);
+
+    const wrong = await tryDelete(c.page, {
+      confirmation: aRow.username,
+      userId: aRow.id,
+    });
+    check(
+      "deleteMyAccount refuses another user's username and ignores an id",
+      /doesn't match your username/.test(wrong.body),
+    );
+
+    await pool.query(
+      `UPDATE session SET created_at = created_at - interval '11 minutes' WHERE user_id = $1`,
+      [cRow.id],
+    );
+    // The cookie cache still says this session is seconds old.
+    const stale = await tryDelete(c.page, { confirmation: cRow.username });
+    check(
+      "deleteMyAccount refuses a session older than ten minutes",
+      /sign in again/.test(stale.body),
+    );
+    await c.page.reload({ waitUntil: "networkidle" });
+    check(
+      "a stale session is offered Google, not the confirm field",
+      (await c.page.locator("#delete-confirm").count()) === 0 &&
+        (await c.page.getByRole("button", { name: /continue with google/i }).count()) === 1,
+    );
+
+    for (const [path, data] of [
+      ["delete-user", {}],
+      ["update-user", { image: "https://example.com/x.jpg" }],
+    ]) {
+      const res = await c.page.request.post(`${BASE}/api/auth/${path}`, {
+        data,
+        headers: { origin: BASE },
+        failOnStatusCode: false,
+      });
+      check(`Better Auth's /${path} is closed`, res.status() === 404, `status ${res.status()}`);
+    }
+
+    const mint = (pathname) =>
+      c.page.request.post(`${BASE}/api/blob/upload`, {
+        data: {
+          type: "blob.generate-client-token",
+          payload: { pathname, clientPayload: null, multipart: false },
+        },
+        failOnStatusCode: false,
+      });
+    const own = await mint(`u/${cRow.id}/avatars/1.jpg`);
+    if (own.status() === 501) {
+      console.log("  skip upload folder check — BLOB_READ_WRITE_TOKEN not set");
+    } else {
+      const foreign = await mint(`u/${aRow.id}/avatars/1.jpg`);
+      check(
+        "upload tokens are only issued for the caller's own folder",
+        own.status() === 200 && foreign.status() === 400,
+        `own ${own.status()}, foreign ${foreign.status()}`,
+      );
+    }
+
+    const framed = await c.page.request.get(`${BASE}/settings/delete`);
+    check(
+      "pages refuse to be framed",
+      /frame-ancestors 'none'/.test(framed.headers()["content-security-policy"] ?? ""),
+    );
+
+    check(
+      "every refused attempt left both accounts in place",
+      Boolean(await userRow(cUser.email)) && Boolean(await userRow(USERS[0].email)),
+    );
+
+    // And the real thing, through the screen, on a session made fresh again.
+    await pool.query(`UPDATE session SET created_at = $2 WHERE user_id = $1`, [
+      cRow.id,
+      new Date().toISOString(),
+    ]);
+    await c.page.goto(`${BASE}/settings/delete`, { waitUntil: "networkidle" });
+    await c.page.evaluate(() => {
+      localStorage.setItem("pump.probe", "1");
+      sessionStorage.setItem("pump.list.probe", "1");
+    });
+    const button = c.page.getByRole("button", { name: /delete my account/i });
+    await c.page.locator("#delete-confirm").fill("not-me");
+    check("the button stays disabled on the wrong name", await button.isDisabled());
+    await c.page.locator("#delete-confirm").fill(`@${cRow.username}`);
+    await button.click();
+    await c.page.waitForURL(/\/sign-in/, { timeout: 20000 });
+    check("deleting removes the account", !(await userRow(cUser.email)));
+    check(
+      "this browser keeps no cookie or stored data",
+      (await c.ctx.cookies()).every((k) => !/session/.test(k.name)) &&
+        (await c.page.evaluate(
+          () =>
+            localStorage.getItem("pump.probe") === null &&
+            sessionStorage.getItem("pump.list.probe") === null,
+        )),
+    );
+    await cOther.page.goto(`${BASE}/feed`, { waitUntil: "networkidle" });
+    check(
+      "another signed-in browser is locked out at once",
+      /\/sign-in/.test(cOther.page.url()),
+      cOther.page.url(),
+    );
+    const again = await session(cUser);
+    const reborn = await userRow(cUser.email);
+    check("the same email starts a new, separate account", reborn && reborn.id !== cRow.id);
+    await again.ctx.close();
+  } finally {
+    await pool.query(`DELETE FROM "user" WHERE email = $1`, [cUser.email]);
+    await pool.end();
+  }
 } catch (err) {
   failures.push(`fatal: ${err.message}`);
   console.log(`  FAIL fatal: ${err.message}`);

@@ -83,6 +83,7 @@ const ROUTES = [
   "/records",
   "/profile",
   "/settings",
+  "/settings/delete",
   "/friends",
   "/gyms",
   "/coop",

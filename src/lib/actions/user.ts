@@ -6,7 +6,7 @@ import { z } from "zod";
 import { db } from "@/lib/db";
 import { user } from "@/lib/db/schema";
 import { getCurrentUser } from "@/lib/session";
-import { isBlobUrl } from "@/lib/blob";
+import { isOwnBlobUrl } from "@/lib/blob";
 import { WEEK_START_DAYS, type WeekStart } from "@/lib/week";
 
 const usernameSchema = z
@@ -131,8 +131,8 @@ export async function updateProfile(input: {
 /**
  * Persist an avatar the client uploaded straight to Blob storage.
  *
- * The URL is caller-supplied, so it is checked against the store's own
- * hostname before being written — otherwise this is an open redirect that
+ * The URL is caller-supplied, so it is checked against the store's hostname
+ * and the caller's own folder before being written — otherwise this is an open redirect that
  * renders an arbitrary remote image under someone's name, and `next/image`
  * would refuse to load it anyway.
  */
@@ -140,7 +140,7 @@ export async function setAvatar(url: string | null): Promise<ActionResult> {
   const me = await getCurrentUser();
   if (!me) return { ok: false, error: "Not signed in" };
 
-  if (url !== null && !isBlobUrl(url)) {
+  if (url !== null && !isOwnBlobUrl(url, me.id)) {
     return { ok: false, error: "That image didn't upload correctly" };
   }
 
